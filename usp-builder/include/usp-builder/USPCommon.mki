@@ -195,6 +195,16 @@ PYTHONIOENCODING = utf-8:surrogateescape
 export PYTHONIOENCODING
 
 #
+# $(call strings-equal,<string1>,<string2>)
+#
+strings-equal = $(if $(and $(findstring x$1,x$2),$(findstring x$2,x$1)),yes)
+
+#
+# $(call strings-not-equal,<string1>,<string2>)
+#
+strings-not-equal = $(if $(call strings-equal,$1,$2),,yes)
+
+#
 # $(call unset,<environment variable>)
 #
 unset = $(if $(unix-like),unset $1,set $1=)
