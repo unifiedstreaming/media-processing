@@ -147,10 +147,14 @@ get-command = $(strip \
 # determine the default system python interpreter
 #
 default-usp-system-python := $(strip \
-  $(if $(strip $(shell python3 --version 2>$(dev-null))), \
-    python3 \
+  $(if $(windows), \
+    python.exe \
   , \
-    python \
+    $(if $(strip $(shell python3 --version 2>$(dev-null))), \
+      python3 \
+    , \
+      python \
+    ) \
   ) \
 )
 

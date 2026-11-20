@@ -183,27 +183,24 @@ rule staged-dll-dependency ( library-name )
   return <dependency>$(dll) ;
 }
 
-rule default-system-python ( )
+rule default-usp-system-python ( )
 {
-  local nullfile ;
+  local result ;
   if [ os.name ] = NT
   {
-    nullfile = NUL ;
+    result = python.exe ;
   }
   else
   {
-    nullfile = /dev/null ;
-  }
-
-  local result ;
-  local probe = [ SHELL python3 --version 2>$(nullfile) : strip-eol ] ;
-  if "$(probe)" != ""
-  {
-    result = python3 ;
-  }
-  else
-  {
-    result = python ;
+    local probe = [ SHELL python3 --version 2>/dev/null : strip-eol ] ;
+    if "$(probe)" != ""
+    {
+      result = python3 ;
+    }
+    else
+    {
+      result = python ;
+    }
   }
 
   return "$(result)" ;
@@ -214,7 +211,7 @@ rule system-python ( )
   local result = [ os.environ "usp-system-python" ] ;
   if $(result) = ""
   {
-    result = [ default-system-python ] ;
+    result = [ default-usp-system-python ] ;
   }
   return "$(result)" ;
 }
