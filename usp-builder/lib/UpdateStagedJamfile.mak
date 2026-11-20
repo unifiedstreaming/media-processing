@@ -23,19 +23,21 @@
 
 include usp-builder/USPCommon.mki
 
-jamfile := $(call required-value,jamfile)
-jamfile-dir := $(patsubst %/,%,$(dir $(jamfile)))
+override jamfile := $(call required-value,jamfile)
+override jamfile-dir := $(patsubst %/,%,$(dir $(jamfile)))
 
-libname := $(call required-value,libname)
-libfile := $(strip $(libfile))
-incdir := $(call required-value,incdir)
-prereq-libs := $(strip $(prereq-libs))
+override libname := $(call required-value,libname)
+override libfile := $(strip $(libfile))
+override incdir := $(call required-value,incdir)
+override prereq-libs := $(strip $(prereq-libs))
+override required-defines := $(strip $(required-defines))
+override required-syslibs := $(strip $(required-syslibs))
 
 .PHONY: all
 all: $(jamfile)
 
 $(jamfile): $(libfile) | $(jamfile-dir)
-	$(file >$@,$(call staged-jamfile-content,$(libname),$(libfile),$(incdir),$(prereq-libs)))
+	$(file >$@,$(call staged-jamfile-content,$(libname),$(libfile),$(incdir),$(prereq-libs),,,$(required-defines),$(required-syslibs)))
 	@echo updated $@
 
 $(jamfile-dir):
