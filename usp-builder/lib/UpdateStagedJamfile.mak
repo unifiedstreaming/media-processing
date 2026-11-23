@@ -33,12 +33,20 @@ override prereq-libs := $(strip $(prereq-libs))
 override required-defines := $(strip $(required-defines))
 override required-syslibs := $(strip $(required-syslibs))
 
+override prev-content := $(file <$(jamfile))
+override next-content := $(call staged-jamfile-content,$(libname),$(libfile),$(incdir),$(prereq-libs),,,$(required-defines),$(required-syslibs))
+
 .PHONY: all
 all: $(jamfile)
 
-$(jamfile): $(libfile) | $(jamfile-dir)
-	$(file >$@,$(call staged-jamfile-content,$(libname),$(libfile),$(incdir),$(prereq-libs),,,$(required-defines),$(required-syslibs)))
+$(jamfile): \
+  $(if $(call strings-not-equal,$(prev-content),$(next-content)),update) \
+  | $(jamfile-dir)
+	$(file >$@,$(next-content))
 	@echo updated $@
 
 $(jamfile-dir):
 	$(usp-mkdir-p) "$(call to-shell,$@)"
+
+.PHONY: update
+update:
