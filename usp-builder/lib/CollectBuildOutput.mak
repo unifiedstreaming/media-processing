@@ -213,6 +213,22 @@ override dst-dirs := $(call dedup,$(patsubst %/,%,$(dir \
   $(dst-dylibfiles) $(dst-dllfiles) $(dst-pdbfiles) \
 )))
 
+#
+# Determine phony targets for calling UpdateStagedJamfile
+#
+ifdef with-devel
+  override lib-jamtargets := $(addsuffix .libjam, \
+    $(patsubst $(libs-dir)/%,%,$(libfiles)))
+  override so-jamtargets := $(addsuffix .sojam, \
+    $(patsubst $(libs-dir)/%,%,$(sofiles)))
+  override dylib-jamtargets := $(addsuffix .dylibjam, \
+    $(patsubst $(libs-dir)/%,%,$(dylibfiles)))
+else
+  override lib-jamtargets :=
+  override so-jamtargets :=
+  override dylib-jamtargets :=
+endif
+
 override jam-dir := $(dest-dir)/lib/jamfiles
 
 .PHONY: all
@@ -222,7 +238,10 @@ all: \
   $(dst-sofiles) \
   $(dst-dylibfiles) \
   $(dst-dllfiles) \
-  $(dst-pdbfiles)
+  $(dst-pdbfiles) \
+  $(lib-jamtargets) \
+  $(so-jamtargets) \
+  $(dylib-jamtargets)
 
 $(dst-hdrfiles): | $(dst-dirs)
 
@@ -233,12 +252,6 @@ $(dst-libfiles): | $(dst-dirs)
 
 $(dst-libfiles): $(dest-dir)/lib/%: $(libs-dir)/%
 	$(usp-cp) "$(call to-shell,$<)" "$(call to-shell,$@)"
-	$(MAKE) -I "$(usp-builder-include-dir)" \
-	  -f "$(usp-builder-lib-dir)/UpdateStagedJamfile.mak" \
-	  jamfile="$(jam-dir)/$(call libfile-libname,$<)/jamfile" \
-	  libfile="$@" \
-	  libname="$(call libfile-libname,$<)" \
-	  incdir="$(dest-dir)/include"
 
 $(dst-sofiles): | $(dst-dirs)
 
@@ -251,26 +264,12 @@ ifdef with-devel
 	$(if $(call devel-link,$<,$(devlinks)),$(usp-ln-sf) \
 	  "$(call to-shell,$(notdir $@))" \
 	  "$(call to-shell,$(dir $@)$(call devel-link,$<,$(devlinks)))")
-	$(MAKE) -I "$(usp-builder-include-dir)" \
-	  -f "$(usp-builder-lib-dir)/UpdateStagedJamfile.mak" \
-	  jamfile="$(jam-dir)/$(call sofile-libname,$<,$(devlinks))/jamfile" \
-	  libfile="$(dir $@)$(call sofile-libfilename,$<,$(devlinks))" \
-	  libname="$(call sofile-libname,$<,$(devlinks))" \
-	  incdir="$(dest-dir)/include"
 endif
 
 $(dst-dylibfiles): | $(dst-dirs)
 
 $(dst-dylibfiles): $(dest-dir)/lib/%: $(libs-dir)/%
 	$(usp-cp) "$(call to-shell,$<)" "$(call to-shell,$@)"
-ifdef with-devel
-	$(MAKE) -I "$(usp-builder-include-dir)" \
-	  -f "$(usp-builder-lib-dir)/UpdateStagedJamfile.mak" \
-	  jamfile="$(jam-dir)/$(call libfile-libname,$<)/jamfile" \
-	  libfile="$@" \
-	  libname="$(call libfile-libname,$<)" \
-	  incdir="$(dest-dir)/include"
-endif
 
 $(dst-dllfiles): | $(dst-dirs)
 
@@ -284,3 +283,30 @@ $(dst-pdbfiles): $(pdb-dest-dir)/%: $(libs-dir)/%
 
 $(dst-dirs):
 	$(usp-mkdir-p) "$(call to-shell,$@)"
+
+.PHONY: $(lib-jamtargets)
+$(lib-jamtargets): %.libjam: $(dest-dir)/lib/%
+	$(MAKE) -I "$(usp-builder-include-dir)" \
+	  -f "$(usp-builder-lib-dir)/UpdateStagedJamfile.mak" \
+	  jamfile="$(jam-dir)/$(call libfile-libname,$<)/jamfile" \
+	  libfile="$<" \
+	  libname="$(call libfile-libname,$<)" \
+	  incdir="$(dest-dir)/include"
+
+.PHONY: $(so-jamtargets)
+$(so-jamtargets): %.sojam: $(dest-dir)/lib/%
+	$(MAKE) -I "$(usp-builder-include-dir)" \
+	  -f "$(usp-builder-lib-dir)/UpdateStagedJamfile.mak" \
+	  jamfile="$(jam-dir)/$(call sofile-libname,$<,$(devlinks))/jamfile" \
+	  libfile="$(dir $<)$(call sofile-libfilename,$<,$(devlinks))" \
+	  libname="$(call sofile-libname,$<,$(devlinks))" \
+	  incdir="$(dest-dir)/include"
+
+.PHONY: $(dylib-jamtargets)
+$(dylib-jamtargets): %.dylibjam: $(dest-dir)/lib/%
+	$(MAKE) -I "$(usp-builder-include-dir)" \
+	  -f "$(usp-builder-lib-dir)/UpdateStagedJamfile.mak" \
+	  jamfile="$(jam-dir)/$(call libfile-libname,$<)/jamfile" \
+	  libfile="$<" \
+	  libname="$(call libfile-libname,$<)" \
+	  incdir="$(dest-dir)/include"
