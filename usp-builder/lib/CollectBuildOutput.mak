@@ -166,6 +166,9 @@ else
   override pdb-dest-dir := $(dest-dir)/bin
 endif
 
+override required-defines := $(strip $(required-defines))
+override required-syslibs := $(strip $(required-syslibs))
+
 ifdef windows
   override sopaths :=
   override dylibfiles :=
@@ -291,7 +294,9 @@ $(lib-jamtargets): %.libjam: $(dest-dir)/lib/%
 	  jamfile="$(jam-dir)/$(call libfile-libname,$<)/jamfile" \
 	  libfile="$<" \
 	  libname="$(call libfile-libname,$<)" \
-	  incdir="$(dest-dir)/include"
+	  incdir="$(dest-dir)/include" \
+	  required-defines="$(required-defines)" \
+	  required-syslibs="$(required-syslibs)"
 
 .PHONY: $(so-jamtargets)
 $(so-jamtargets): %.sojam: $(dest-dir)/lib/%
@@ -300,7 +305,9 @@ $(so-jamtargets): %.sojam: $(dest-dir)/lib/%
 	  jamfile="$(jam-dir)/$(call sofile-libname,$<,$(devlinks))/jamfile" \
 	  libfile="$(dir $<)$(call sofile-libfilename,$<,$(devlinks))" \
 	  libname="$(call sofile-libname,$<,$(devlinks))" \
-	  incdir="$(dest-dir)/include"
+	  incdir="$(dest-dir)/include" \
+	  required-defines="$(required-defines)" \
+	  required-syslibs="$(required-syslibs)"
 
 .PHONY: $(dylib-jamtargets)
 $(dylib-jamtargets): %.dylibjam: $(dest-dir)/lib/%
@@ -309,4 +316,6 @@ $(dylib-jamtargets): %.dylibjam: $(dest-dir)/lib/%
 	  jamfile="$(jam-dir)/$(call libfile-libname,$<)/jamfile" \
 	  libfile="$<" \
 	  libname="$(call libfile-libname,$<)" \
-	  incdir="$(dest-dir)/include"
+	  incdir="$(dest-dir)/include" \
+	  required-defines="$(required-defines)" \
+	  required-syslibs="$(required-syslibs)"
