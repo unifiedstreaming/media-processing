@@ -250,6 +250,13 @@ to-shell = $(if $(unix-like),$(call unescape,$1),$(subst /,\,$(call unescape,$1)
 to-native = $(if $(cygwin),$(shell cygpath --windows "$(call to-shell,$1)"),$(call to-shell,$1))
 
 #
+# $(call from-native,<path>)
+#
+# Converts a native path to one understood by make
+#
+from-native = $(call to-make,$(if $(cygwin),$(shell cygpath --unix '$1'),$1)) 
+
+#
 # $(call non-relative-path,<path>)
 #
 # Converts <path> to a path insensitive to changing the current
@@ -937,9 +944,24 @@ check-duplicate-basenames = $(strip \
 read-link = $(if $(windows),,$(shell readlink "$(call to-shell,$1)"))
 
 #
-# $(call checked-python-sysconfig-var,<name>,<result>)
+# $(call checked-python-syspath,<name>,<result>)
 #
-checked-python-sysconfig-var = $(strip \
+checked-python-syspath = $(strip \
+  $(if $(or $(filter-out 1,$(words $2)),$(filter None,$2)), \
+    $(error failed to determine python sysconfig path '$1') \
+  ) \
+  $(call from-native,$2) \
+)
+    
+#
+# $(call python-syspath,<name>)
+#
+python-syspath = $(call checked-python-syspath,$1,$(shell "$(call to-shell,$(usp-system-python))" -c "import sysconfig; print(sysconfig.get_path('$1'))"))
+
+#
+# $(call checked-python-sysvar,<name>,<result>)
+#
+checked-python-sysvar = $(strip \
   $(if $(or $(filter-out 1,$(words $2)),$(filter None,$2)), \
     $(error failed to determine python sysconfig variable '$1') \
   ) \
@@ -947,14 +969,53 @@ checked-python-sysconfig-var = $(strip \
 )
     
 #
-# $(call python-sysconfig-var,<name>)
+# $(call python-sysvar,<name>)
 #
-python-sysconfig-var = $(call checked-python-sysconfig-var,$1,$(shell "$(call to-shell,$(usp-system-python))" -c "import sysconfig; print(sysconfig.get_config_var('$1'))"))
+python-sysvar = $(call checked-python-sysvar,$1,$(shell "$(call to-shell,$(usp-system-python))" -c "import sysconfig; print(sysconfig.get_config_var('$1'))"))
 
 #
 # $(call python-extension-filename,<extension name>)
 #
-python-extension-filename = $1$(call python-sysconfig-var,EXT_SUFFIX)
+python-extension-filename = $1$(call python-sysvar,EXT_SUFFIX)
+
+#
+# $(python-rtlib-include-dir)
+#
+python-rtlib-include-dir = $(strip \
+  $(if $(darwin), \
+    $(call from-native,$(call python-sysvar,INCLUDEPY)) \
+  , \
+    $(call python-syspath,include) \
+  ) \
+)
+
+#
+# $(call python-rtlib-filepath-default,<libdir value>,<ldlibrary value>)
+#
+python-rtlib-filepath-default = $(strip \
+  $(if $(wildcard $(call from-native,$1/$2)), \
+    $(call REM,library found in libdir) \
+    $(call from-native,$1/$2) \
+  , \
+    $(call REM,fall back to LIBPL - Ubuntu 18 and 20, maybe others) \
+    $(call from-native,$(call python-sysvar,LIBPL)/$2) \
+  ) \
+)
+
+#
+# $(python-rtlib-filepath)
+#
+python-rtlib-filepath = $(strip \
+  $(if $(windows), \
+    $(call from-native,$(call python-sysvar,prefix)\libs\python$(call python-sysvar,py_version_nodot).lib) \
+  , \
+    $(if $(darwin), \
+      $(call from-native,$(call python-sysvar,LIBDIR)/libpython$(call python-sysvar,LDVERSION).dylib) \
+    , \
+      $(call python-rtlib-filepath-default,$(call python-sysvar,LIBDIR),$(call python-sysvar,LDLIBRARY)) \
+    ) \
+  ) \
+)
 
 # 
 # $(call checked-read-single-word-file,<filename>,<contents>)
