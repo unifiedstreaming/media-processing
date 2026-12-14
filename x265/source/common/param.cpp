@@ -182,6 +182,7 @@ void x265_param_default(x265_param* param)
     param->bEmitHDRSEI = 0; /*Deprecated*/
     param->bEmitHDR10SEI = 0;
     param->bEmitIDRRecoverySEI = 0;
+    param->bEmitFrameFieldInfo = 0;
 
     /* CU definitions */
     param->maxCUSize = 64;
@@ -200,6 +201,7 @@ void x265_param_default(x265_param* param)
     param->lookaheadDepth = 20;
     param->bFrameAdaptive = X265_B_ADAPT_TRELLIS;
     param->bBPyramid = 1;
+    param->bPyramidQpScale = 1.0;
     param->scenecutThreshold = 40; /* Magic number pulled in from x264 */
     param->bHistBasedSceneCut = 0;
     param->lookaheadSlices = 8;
@@ -231,6 +233,7 @@ void x265_param_default(x265_param* param)
     param->bEnableConstrainedIntra = 0;
     param->bEnableStrongIntraSmoothing = 1;
     param->bEnableFastIntra = 0;
+    param->bEnableIntra64x64 = 0;
     param->bEnableSplitRdSkip = 0;
 
     /* Inter Coding tools */
@@ -401,13 +404,19 @@ void x265_param_default(x265_param* param)
     param->maxAUSizeFactor = 1;
     param->naluFile[0] = 0;
 
+    /* ML CTU partition prediction */
+    param->bEnableMLCTUPred = 0;
+    param->mlModelDir[0] = 0;
+
     /* DCT Approximations */
     param->bLowPassDct = 0;
     param->bAnalysisType = 0;
     param->bSingleSeiNal = 0;
+    param->bUserSEIRaw = 0;
 
     /* SEI messages */
     param->preferredTransferCharacteristics = -1;
+    param->framePacking = -1;
     param->pictureStructure = -1;
     param->bEmitCLL = 1;
 
@@ -438,6 +447,9 @@ void x265_param_default(x265_param* param)
     /* Film grain characteristics model filename */
     param->filmGrain = NULL;
     param->aomFilmGrain = NULL;
+
+    param->rc.bVfrFlag = 0;
+
     param->bEnableSBRC = 0;
 
     /* Multi-View Encoding*/
@@ -580,6 +592,12 @@ int x265_param_default_preset(x265_param* param, const char* preset, const char*
             param->maxNumReferences = 4;
             param->limitModes = 1;
             param->lookaheadSlices = 4; // limit parallelism as already enough work exists
+            param->bBPyramid = X265_B_PYRAMID_HIERARCHICAL;
+            param->bPyramidQpScale = 1.0;
+            param->bframes = 8;
+            param->bEnableTemporalFilter = 1;
+            param->bSelectiveMCSTF = 1;
+            param->mcstfFrameRange = 2;
         }
         else if (!strcmp(preset, "slower"))
         {
@@ -601,6 +619,12 @@ int x265_param_default_preset(x265_param* param, const char* preset, const char*
             param->limitModes = 1;
             param->lookaheadSlices = 0; // disabled for best quality
             param->limitTU = 4;
+            param->bBPyramid = X265_B_PYRAMID_HIERARCHICAL;
+            param->bPyramidQpScale = 1.0;
+            param->bEnableTemporalFilter = 1;
+            param->bSelectiveMCSTF = 1;
+            param->mcstfFrameRange = 4;
+            param->bEnableIntra64x64 = 1;
         }
         else if (!strcmp(preset, "veryslow"))
         {
@@ -608,8 +632,8 @@ int x265_param_default_preset(x265_param* param, const char* preset, const char*
             param->bEnableWeightedBiPred = 1;
             param->bEnableAMP = 1;
             param->bEnableRectInter = 1;
-            param->lookaheadDepth = 40;
-            param->bframes = 8;
+            param->lookaheadDepth = 48;
+            param->bframes = 15;
             param->tuQTMaxInterDepth = 3;
             param->tuQTMaxIntraDepth = 3;
             param->rdLevel = 6;
@@ -623,6 +647,12 @@ int x265_param_default_preset(x265_param* param, const char* preset, const char*
             param->limitModes = 0;
             param->lookaheadSlices = 0; // disabled for best quality
             param->limitTU = 0;
+            param->bBPyramid = X265_B_PYRAMID_HIERARCHICAL;
+            param->bPyramidQpScale = 1.0;
+            param->bEnableTemporalFilter = 1;
+            param->bSelectiveMCSTF = 1;
+            param->mcstfFrameRange = 4;
+            param->bEnableIntra64x64 = 1;
         }
         else if (!strcmp(preset, "placebo"))
         {
@@ -630,9 +660,9 @@ int x265_param_default_preset(x265_param* param, const char* preset, const char*
             param->bEnableWeightedBiPred = 1;
             param->bEnableAMP = 1;
             param->bEnableRectInter = 1;
-            param->lookaheadDepth = 60;
+            param->lookaheadDepth = 64;
             param->searchRange = 92;
-            param->bframes = 8;
+            param->bframes = 15;
             param->tuQTMaxInterDepth = 4;
             param->tuQTMaxIntraDepth = 4;
             param->rdLevel = 6;
@@ -647,6 +677,12 @@ int x265_param_default_preset(x265_param* param, const char* preset, const char*
             param->limitReferences = 0;
             param->lookaheadSlices = 0; // disabled for best quality
             // TODO: optimized esa
+            param->bBPyramid = X265_B_PYRAMID_HIERARCHICAL;
+            param->bPyramidQpScale = 1.0;
+            param->bEnableTemporalFilter = 1;
+            param->bSelectiveMCSTF = 1;
+            param->mcstfFrameRange = 4;
+            param->bEnableIntra64x64 = 1;
         }
         else
             return -1;
@@ -703,7 +739,7 @@ int x265_param_default_preset(x265_param* param, const char* preset, const char*
         }
         else if (!strcmp(tune, "animation"))
         {
-            param->bframes = (param->bframes + 2) >= param->lookaheadDepth? param->bframes : param->bframes + 2;
+            param->bframes = ((param->bframes + 2) >= param->lookaheadDepth || (param->bframes + 2) > X265_BFRAME_MAX) ? param->bframes : param->bframes + 2;
             param->psyRd = 0.4;
             param->rc.aqStrength = 0.4;
             param->deblockingFilterBetaOffset = 1;
@@ -786,7 +822,6 @@ int x265_scenecut_aware_qp_param_parse(x265_param* p, const char* name, const ch
     return bError ? X265_PARAM_BAD_VALUE : 0;
 }
 
-
 /* internal versions of string-to-int with additional error checking */
 #undef atoi
 #undef atof
@@ -838,6 +873,7 @@ int x265_zone_param_parse(x265_param* p, const char* name, const char* value)
     if (0);
     OPT("ref") p->maxNumReferences = atoi(value);
     OPT("fast-intra") p->bEnableFastIntra = atobool(value);
+    OPT("intra-64x64") p->bEnableIntra64x64 = atobool(value);
     OPT("early-skip") p->bEnableEarlySkip = atobool(value);
     OPT("rskip") p->recursionSkipMode = atoi(value);
     OPT("rskip-edge-threshold") p->edgeVarThreshold = atoi(value)/100.0f;
@@ -1017,22 +1053,7 @@ int x265_param_parse(x265_param* p, const char* name, const char* value)
     }
     OPT("fps")
     {
-        if (sscanf(value, "%u/%u", &p->fpsNum, &p->fpsDenom) == 2)
-            ;
-        else
-        {
-            float fps = (float)atof(value);
-            if (fps > 0 && fps <= INT_MAX / 1000)
-            {
-                p->fpsNum = (int)(fps * 1000 + .5);
-                p->fpsDenom = 1000;
-            }
-            else
-            {
-                p->fpsNum = atoi(value);
-                p->fpsDenom = 1;
-            }
-        }
+        x265_parse_fps(value, p->fpsNum, p->fpsDenom, bError);
     }
     OPT("frame-threads") p->frameNumThreads = atoi(value);
     OPT("pmode") p->bDistributeModeAnalysis = atobool(value);
@@ -1190,7 +1211,7 @@ int x265_param_parse(x265_param* p, const char* name, const char* value)
     OPT("hash") p->decodedPictureHashSEI = atoi(value);
     OPT("aud") p->bEnableAccessUnitDelimiters = atobool(value);
     OPT("info") p->bEmitInfoSEI = atobool(value);
-    OPT("b-pyramid") p->bBPyramid = atobool(value);
+    OPT("b-pyramid") p->bBPyramid = atoi(value);
     OPT("hrd") p->bEmitHRDSEI = atobool(value);
     OPT2("ipratio", "ip-factor") p->rc.ipFactor = atof(value);
     OPT2("pbratio", "pb-factor") p->rc.pbFactor = atof(value);
@@ -1352,6 +1373,8 @@ int x265_param_parse(x265_param* p, const char* name, const char* value)
     {
         if (0) ;
         OPT("csv") snprintf(p->csvfn, X265_MAX_STRING_SIZE, "%s", value);
+        OPT("intra-64x64") p->bEnableIntra64x64 = atobool(value);
+        OPT("b-pyramid-qp-scale") p->bPyramidQpScale = atof(value);
         OPT("csv-log-level") p->csvLogLevel = atoi(value);
         OPT("qpmin") p->rc.qpMin = atoi(value);
         OPT("analyze-src-pics") p->bSourceReferenceEstimation = atobool(value);
@@ -1436,8 +1459,10 @@ int x265_param_parse(x265_param* p, const char* name, const char* value)
         OPT("radl") p->radl = atoi(value);
         OPT("max-ausize-factor") p->maxAUSizeFactor = atof(value);
         OPT("dynamic-refine") p->bDynamicRefine = atobool(value);
+        OPT("sei-udu-raw") p->bUserSEIRaw = atobool(value);
         OPT("single-sei") p->bSingleSeiNal = atobool(value);
         OPT("atc-sei") p->preferredTransferCharacteristics = atoi(value);
+        OPT("frame-packing") p->framePacking = atoi(value);
         OPT("pic-struct") p->pictureStructure = atoi(value);
         OPT("chunk-start") p->chunkStart = atoi(value);
         OPT("chunk-end") p->chunkEnd = atoi(value);
@@ -1523,7 +1548,12 @@ int x265_param_parse(x265_param* p, const char* name, const char* value)
         /* Film grain characterstics model filename */
         OPT("film-grain") p->filmGrain = (char* )value;
         OPT("aom-film-grain") p->aomFilmGrain = (char*)value;
-        OPT("mcstf") p->bEnableTemporalFilter = atobool(value);
+        OPT("mcstf")
+        {
+            p->bEnableTemporalFilter = atobool(value);
+            if (!p->bEnableTemporalFilter)
+                p->bSelectiveMCSTF = 0;
+        }
         OPT("mcstf-ref-range") p->mcstfFrameRange = atoi(value);
         OPT("selective-mcstf") p->bSelectiveMCSTF = atobool(value);
         OPT("sbrc") p->bEnableSBRC = atobool(value);
@@ -1569,6 +1599,9 @@ int x265_param_parse(x265_param* p, const char* name, const char* value)
         OPT("fovea-delta") p->foveaDelta = (float)atof(value);
         OPT("fovea-sigma") p->foveaSigma = (float)atof(value);
         OPT("fovea-gaze-file") p->foveaGazeFile = strdup(value);
+        OPT("ml-ctu-pred") p->bEnableMLCTUPred = atobool(value);
+        OPT("ml-model-dir") snprintf(p->mlModelDir, X265_MAX_STRING_SIZE, "%s", value);
+        OPT("vfr") p->rc.bVfrFlag = atobool(value);
         else
             return X265_PARAM_BAD_NAME;
     }
@@ -1605,6 +1638,28 @@ double x265_atof(const char* str, bool& bError)
         bError = true;
     return v;
 }
+
+void x265_parse_fps(const char *v, uint32_t& num, uint32_t& denom, bool& bError)
+{
+    if (sscanf(v, "%u/%u", &num, &denom) == 2 && num > 0 && denom > 0);
+    else
+    {
+        float fps = (float)x265_atof(v, bError);
+        if (fps > 0 && fps <= INT_MAX / 1000)
+        {
+            num = (int)(fps * 1000 + .5);
+            denom = 1000;
+        }
+        else
+        {
+            num = x265_atoi(v, bError);
+            denom = 1;
+        }
+    }
+    if (!bError)
+        bError = (num == 0 || denom == 0);
+}
+
 
 /* cpu name can be:
  *   auto || true - x265::cpu_detect()
@@ -1882,6 +1937,8 @@ int x265_check_params(x265_param* param)
           "Valid quality based range: -qpBDOffsetY to 51");
     CHECK(param->bFrameAdaptive < 0 || param->bFrameAdaptive > 2,
           "Valid adaptive b scheduling values 0 - none, 1 - fast, 2 - full");
+    CHECK(param->bBPyramid < X265_B_PYRAMID_NONE || param->bBPyramid > X265_B_PYRAMID_HIERARCHICAL,
+          "Valid b-pyramid values 0 - none, 1 - normal, 2 - hierarchical");
     CHECK(param->logLevel<-1 || param->logLevel> X265_LOG_FULL,
           "Valid Logging level -1:none 0:error 1:warning 2:info 3:debug 4:full");
     CHECK(param->scenecutThreshold < 0,
@@ -1921,6 +1978,8 @@ int x265_check_params(x265_param* param)
           "Target bitrate can not be less than zero");
     CHECK(param->rc.qCompress < 0.5 || param->rc.qCompress > 1.0,
           "qCompress must be between 0.5 and 1.0");
+    CHECK(param->bPyramidQpScale < 0 || param->bPyramidQpScale > 2.0,
+          "b-pyramid-qp-scale must be between 0 and 2");
     if (param->noiseReductionIntra)
         CHECK(0 > param->noiseReductionIntra || param->noiseReductionIntra > 2000, "Valid noise reduction range 0 - 2000");
     if (param->noiseReductionInter)
@@ -1948,6 +2007,9 @@ int x265_check_params(x265_param* param)
         "Invalid refine-inter value, refine-inter levels 0 to 3 supported");
     CHECK(param->intraRefine > 4 || param->intraRefine < 0,
         "Invalid refine-intra value, refine-intra levels 0 to 3 supported");
+    if (param->bEnableIntra64x64 && param->bDynamicRefine && param->intraRefine == 4)
+        x265_log(param, X265_LOG_WARNING,
+            "intra-64x64 with dynamic-refine and refine-intra 4: the exhaustive intra re-search is skipped on classify frames to keep the 64x64 reconstruction consistent with the bitstream\n");
     CHECK(param->ctuDistortionRefine < 0 || param->ctuDistortionRefine > 1,
         "Invalid refine-ctu-distortion value, must be either 0 or 1");
     CHECK(param->maxAUSizeFactor < 0.5 || param->maxAUSizeFactor > 1.0,
@@ -1963,11 +2025,6 @@ int x265_check_params(x265_param* param)
         CHECK((param->internalCsp != X265_CSP_I420), "Dolby Vision profile - 5, profile - 8.1, profile - 8.2 and profile - 8.4 requires YCbCr 4:2:0 color space\n");
         if (param->dolbyProfile == 81)
             CHECK(param->masteringDisplayColorVolume[0] == 0, "Dolby Vision profile - 8.1 requires Mastering display color volume information\n");
-    }
-    if (param->bField && param->interlaceMode)
-    {
-        CHECK( (param->bFrameAdaptive==0), "Adaptive B-frame decision method should be closed for field feature.\n" );
-        // to do
     }
     CHECK(param->selectiveSAO < 0 || param->selectiveSAO > 4,
         "Invalid SAO tune level. Value must be between 0 and 4 (inclusive)");
@@ -2021,11 +2078,16 @@ int x265_check_params(x265_param* param)
 
     bool isSingleSEI = (param->bRepeatHeaders
                      || param->bEmitHRDSEI
+                     || param->bEmitFrameFieldInfo
                      || param->bEmitInfoSEI
                      || param->bEmitHDR10SEI
                      || param->bEmitIDRRecoverySEI
+                     /* the next 3 enable bEmitFrameFieldInfo later in the encoder set-up */
                    || !!param->interlaceMode
+                     || param->pictureStructure >= 0
+                     || param->bEnableFrameDuplication
                      || param->preferredTransferCharacteristics > 1
+                     || param->framePacking > -1
                      || strlen(param->toneMapFile)
                      || strlen(param->naluFile));
 
@@ -2034,6 +2096,10 @@ int x265_check_params(x265_param* param)
         param->bSingleSeiNal = 0;
         x265_log(param, X265_LOG_WARNING, "None of the SEI messages are enabled. Disabling Single SEI NAL\n");
     }
+    CHECK(param->framePacking != -1 && (param->framePacking < 3 || param->framePacking > 5),
+          "Frame packing arrangement type must be 3 (side by side), 4 (top and bottom) or 5 (temporal interleaving)");
+    CHECK(param->framePacking != -1 && param->numViews > 1,
+          "Frame packing arrangement SEI cannot be used with multi-view encoding, each layer is a full view");
     CHECK(param->confWinRightOffset < 0, "Conformance Window Right Offset must be 0 or greater");
     CHECK(param->confWinBottomOffset < 0, "Conformance Window Bottom Offset must be 0 or greater");
     CHECK(param->decoderVbvMaxRate < 0, "Invalid Decoder Vbv Maxrate. Value can not be less than zero");
@@ -2097,6 +2163,21 @@ int x265_check_params(x265_param* param)
     }
     CHECK(!!param->bEnableSCC&& param->rdLevel != 6, "Enabling scc extension in x265 requires rdlevel of 6 ");
 #endif
+
+    if ((param->bEnableTemporalFilter || param->bSelectiveMCSTF) &&
+        (param->bEnableAlpha || param->numViews > 1))
+    {
+        x265_log(param, X265_LOG_WARNING, "mcstf is disabled; not supported with alpha or multiview\n");
+        param->bEnableTemporalFilter = 0;
+        param->bSelectiveMCSTF = 0;
+    }
+
+    if ((param->bEnableTemporalFilter || param->bSelectiveMCSTF) && param->rc.bEnableGrain)
+    {
+        x265_log(param, X265_LOG_WARNING, "mcstf is disabled with tune grain\n");
+        param->bEnableTemporalFilter = 0;
+        param->bSelectiveMCSTF = 0;
+    }
 
     return check_failed;
 }
@@ -2237,6 +2318,12 @@ void x265_print_params(x265_param* param)
     TOOLOPT(param->bEnableConstrainedIntra, "cip");
     TOOLOPT(param->bIntraInBFrames, "b-intra");
     TOOLOPT(param->bEnableFastIntra, "fast-intra");
+    TOOLOPT(param->bEnableIntra64x64, "intra-64x64");
+    if (param->bBPyramid == X265_B_PYRAMID_HIERARCHICAL && param->bPyramidQpScale != 1.0)
+    {
+        snprintf(tmp, sizeof(tmp), "b-pyramid-qp-scale=%.2f", param->bPyramidQpScale);
+        appendtool(param, buf, sizeof(buf), tmp);
+    }
     TOOLOPT(param->bEnableStrongIntraSmoothing, "strong-intra-smoothing");
     TOOLVAL(param->lookaheadSlices, "lslices=%d");
     TOOLVAL(param->lookaheadThreads, "lthreads=%d")
@@ -2274,7 +2361,7 @@ void x265_print_params(x265_param* param)
     TOOLOPT(param->numViews > 1, "multi-view");
 #endif
 #if ENABLE_HDR10_PLUS
-    TOOLOPT(param->toneMapFile != NULL, "dhdr10-info");
+    TOOLOPT(strlen(param->toneMapFile), "dhdr10-info");
 #endif
     if(param->bEnableTemporalFilter)
     {
@@ -2345,7 +2432,14 @@ char *x265_param2string(x265_param* p, int padx, int pady)
     s += snprintf(s, bufSize - (s - buf), " gop-lookahead=%d", p->gopLookahead);
     s += snprintf(s, bufSize - (s - buf), " bframes=%d", p->bframes);
     s += snprintf(s, bufSize - (s - buf), " b-adapt=%d", p->bFrameAdaptive);
-    BOOL(p->bBPyramid, "b-pyramid");
+    /* 0 and 1 keep the boolean form of the earlier option */
+    if (p->bBPyramid == X265_B_PYRAMID_HIERARCHICAL)
+    {
+        s += snprintf(s, bufSize - (s - buf), " b-pyramid=%d", p->bBPyramid);
+        s += snprintf(s, bufSize - (s - buf), " b-pyramid-qp-scale=%.2f", p->bPyramidQpScale);
+    }
+    else
+        BOOL(p->bBPyramid, "b-pyramid");
     s += snprintf(s, bufSize - (s - buf), " bframe-bias=%d", p->bFrameBias);
     s += snprintf(s, bufSize - (s - buf), " rc-lookahead=%d", p->lookaheadDepth);
     s += snprintf(s, bufSize - (s - buf), " lookahead-slices=%d", p->lookaheadSlices);
@@ -2403,9 +2497,11 @@ char *x265_param2string(x265_param* p, int padx, int pady)
         s += snprintf(s, bufSize - (s - buf), " rskip-edge-threshold=%f", p->edgeVarThreshold);
 
     BOOL(p->bEnableFastIntra, "fast-intra");
+    BOOL(p->bEnableIntra64x64, "intra-64x64");
     BOOL(p->bEnableTSkipFast, "tskip-fast");
     BOOL(p->bCULossless, "cu-lossless");
     BOOL(p->bIntraInBFrames, "b-intra");
+    BOOL(p->bEnableMLCTUPred, "ml-ctu-pred");
     BOOL(p->bEnableSplitRdSkip, "splitrd-skip");
     s += snprintf(s, bufSize - (s - buf), " rdpenalty=%d", p->rdPenalty);
     s += snprintf(s, bufSize - (s - buf), " psy-rd=%.2f", p->psyRd);
@@ -2510,6 +2606,8 @@ char *x265_param2string(x265_param* p, int padx, int pady)
     BOOL(p->bHDR10Opt, "hdr10-opt");
     BOOL(p->bDhdr10opt, "dhdr10-opt");
     BOOL(p->bEmitIDRRecoverySEI, "idr-recovery-sei");
+    if (p->framePacking > -1)
+        s += snprintf(s, bufSize - (s - buf), " frame-packing=%d", p->framePacking);
     if (strlen(p->analysisSave))
         s += snprintf(s, bufSize - (s - buf), " analysis-save");
     if (strlen(p->analysisLoad))
@@ -2528,6 +2626,7 @@ char *x265_param2string(x265_param* p, int padx, int pady)
     s += snprintf(s, bufSize - (s - buf), " refine-analysis-type=%d", p->bAnalysisType);
     s += snprintf(s, bufSize - (s - buf), " copy-pic=%d", p->bCopyPicToFrame);
     s += snprintf(s, bufSize - (s - buf), " max-ausize-factor=%.1f", p->maxAUSizeFactor);
+    BOOL(p->bUserSEIRaw, "sei-udu-raw");
     BOOL(p->bDynamicRefine, "dynamic-refine");
     BOOL(p->bSingleSeiNal, "single-sei");
     BOOL(p->rc.hevcAq, "hevc-aq");
@@ -2544,6 +2643,8 @@ char *x265_param2string(x265_param* p, int padx, int pady)
         s += snprintf(s, bufSize - (s - buf), " film-grain=%s", p->filmGrain); // Film grain characteristics model filename
     if (p->aomFilmGrain)
         s += snprintf(s, bufSize - (s - buf), " aom-film-grain=%s", p->aomFilmGrain);
+    if (p->rc.bVfrFlag) /* only advertise VFR if explicitely enabled */
+        BOOL(p->rc.bVfrFlag, "vfr");
     BOOL(p->bEnableTemporalFilter, "mcstf");
     if (p->bEnableTemporalFilter)
     {
@@ -2833,6 +2934,7 @@ void x265_copy_params(x265_param* dst, x265_param* src)
     dst->bFrameAdaptive = src->bFrameAdaptive;
     dst->bFrameBias = src->bFrameBias;
     dst->bBPyramid = src->bBPyramid;
+    dst->bPyramidQpScale = src->bPyramidQpScale;
     dst->lookaheadDepth = src->lookaheadDepth;
     dst->lookaheadSlices = src->lookaheadSlices;
     dst->lookaheadThreads = src->lookaheadThreads;
@@ -2887,6 +2989,7 @@ void x265_copy_params(x265_param* dst, x265_param* src)
     dst->recursionSkipMode = src->recursionSkipMode;
     dst->edgeVarThreshold = src->edgeVarThreshold;
     dst->bEnableFastIntra = src->bEnableFastIntra;
+    dst->bEnableIntra64x64 = src->bEnableIntra64x64;
     dst->bEnableTSkipFast = src->bEnableTSkipFast;
     dst->bCULossless = src->bCULossless;
     dst->bIntraInBFrames = src->bIntraInBFrames;
@@ -2901,6 +3004,7 @@ void x265_copy_params(x265_param* dst, x265_param* src)
     dst->cbQpOffset = src->cbQpOffset;
     dst->crQpOffset = src->crQpOffset;
     dst->preferredTransferCharacteristics = src->preferredTransferCharacteristics;
+    dst->framePacking = src->framePacking;
     dst->pictureStructure = src->pictureStructure;
 
     dst->rc.rateControlMode = src->rc.rateControlMode;
@@ -3018,6 +3122,7 @@ void x265_copy_params(x265_param* dst, x265_param* src)
     dst->dynamicRd = src->dynamicRd;
     dst->bEmitHDR10SEI = src->bEmitHDR10SEI;
     dst->bEmitHRDSEI = src->bEmitHRDSEI;
+    dst->bEmitFrameFieldInfo = src->bEmitFrameFieldInfo;
     dst->bHDROpt = src->bHDROpt; /*DEPRECATED*/
     dst->bHDR10Opt = src->bHDR10Opt;
     dst->analysisReuseLevel = src->analysisReuseLevel;
@@ -3046,6 +3151,8 @@ void x265_copy_params(x265_param* dst, x265_param* src)
     dst->vbvBufferEnd = src->vbvBufferEnd;
     dst->vbvEndFrameAdjust = src->vbvEndFrameAdjust;
     dst->bAnalysisType = src->bAnalysisType;
+    dst->bEnableMLCTUPred = src->bEnableMLCTUPred;
+    snprintf(dst->mlModelDir, X265_MAX_STRING_SIZE, "%s", src->mlModelDir);
     dst->bCopyPicToFrame = src->bCopyPicToFrame;
     if (strlen(src->analysisSave)) snprintf(dst->analysisSave, X265_MAX_STRING_SIZE, "%s", src->analysisSave);
     else dst->analysisSave[0] = 0;
@@ -3055,6 +3162,7 @@ void x265_copy_params(x265_param* dst, x265_param* src)
     dst->radl = src->radl;
     dst->selectiveSAO = src->selectiveSAO;
     dst->maxAUSizeFactor = src->maxAUSizeFactor;
+    dst->bUserSEIRaw = src->bUserSEIRaw;
     dst->bEmitIDRRecoverySEI = src->bEmitIDRRecoverySEI;
     dst->bDynamicRefine = src->bDynamicRefine;
     dst->bSingleSeiNal = src->bSingleSeiNal;
@@ -3111,6 +3219,9 @@ void x265_copy_params(x265_param* dst, x265_param* src)
     dst->filmGrain = src->filmGrain;
     /* Aom Film grain*/
     dst->aomFilmGrain = src->aomFilmGrain;
+
+    dst->rc.bVfrFlag = src->rc.bVfrFlag;
+
     dst->bEnableSBRC = src->bEnableSBRC;
     dst->bConfigRCFrame = src->bConfigRCFrame;
     dst->isAbrLadderEnable = src->isAbrLadderEnable;

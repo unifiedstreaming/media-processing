@@ -11,7 +11,7 @@ if(POLICY CMP0042)
     cmake_policy(SET CMP0042 NEW) # MACOSX_RPATH
 endif()
 
-cmake_minimum_required (VERSION 2.8.8...3.10) # OBJECT libraries require 2.8.8
+cmake_minimum_required (VERSION 3.10)
 
 if (POLICY CMP0075)
     cmake_policy(SET CMP0075 NEW) # CMAKE_REQUIRED_LIBRARIES warning
@@ -19,6 +19,12 @@ endif()
 
 
 project (x265)
+
+# x265 is built as C++17 (CMake adds -std=c++17 / /std:c++17 for each compiler)
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
 include(CheckIncludeFiles)
 include(CheckFunctionExists)
 include(CheckSymbolExists)
@@ -32,7 +38,7 @@ option(NATIVE_BUILD "Target the build CPU" OFF)
 option(STATIC_LINK_CRT "Statically link C and C++ runtimes for release builds" OFF)
 mark_as_advanced(FPROFILE_USE FPROFILE_GENERATE NATIVE_BUILD)
 # X265_BUILD must be incremented each time the public API is changed
-set(X265_BUILD 217)
+set(X265_BUILD 224)
 configure_file("${PROJECT_SOURCE_DIR}/x265.def.in"
                "${PROJECT_BINARY_DIR}/x265.def")
 configure_file("${PROJECT_SOURCE_DIR}/x265_config.h.in"
@@ -147,8 +153,20 @@ else()
     message(STATUS "Please add this value near ${CMAKE_CURRENT_LIST_FILE}:${CMAKE_CURRENT_LIST_LINE}")
 endif()
 
+option(ENABLE_COOPSLICE_FALSE_SHARING_REDUCTION
+    "Align cooperative lookahead slices and retry helper recruitment" ${ARM64})
+if(ENABLE_COOPSLICE_FALSE_SHARING_REDUCTION)
+    add_definitions(-DX265_ENABLE_COOPSLICE_FALSE_SHARING_REDUCTION=1)
+endif()
+
 if(X64)
-    option(ENABLE_CET "Enable Control-flow Enforcement" OFF)
+    # OpenBSD enforces IBT, so CET is required there
+    if(CMAKE_SYSTEM_NAME STREQUAL "OpenBSD")
+        set(ENABLE_CET_DEFAULT ON)
+    else()
+        set(ENABLE_CET_DEFAULT OFF)
+    endif()
+    option(ENABLE_CET "Enable Control-flow Enforcement" ${ENABLE_CET_DEFAULT})
     if(ENABLE_CET)
         add_definitions(-DENABLE_CET=1)
         list(APPEND ASM_FLAGS "-DENABLE_CET=1")
@@ -159,7 +177,10 @@ if(X64)
 endif(X64)
 
 if(UNIX)
-    list(APPEND PLATFORM_LIBS pthread)
+    find_package(Threads REQUIRED)
+    add_compile_options("$<$<COMPILE_LANGUAGE:CXX>:$<TARGET_PROPERTY:Threads::Threads,INTERFACE_COMPILE_OPTIONS>>")
+    separate_arguments(THREAD_LINK_FLAGS NATIVE_COMMAND "${CMAKE_THREAD_LIBS_INIT}")
+    list(APPEND PLATFORM_LIBS ${THREAD_LINK_FLAGS})
     find_library(LIBRT rt)
     if(LIBRT)
         list(APPEND PLATFORM_LIBS rt)
@@ -198,13 +219,6 @@ if(UNIX)
     if(ENABLE_LIBVMAF)
         add_definitions(-DENABLE_LIBVMAF)
     endif()
-    if(X64)
-        option(ENABLE_CET "Enable Control-flow Enforcement" OFF)
-        if(ENABLE_CET)
-            add_definitions(-DENABLE_CET)
-            list(APPEND ASM_FLAGS "-DENABLE_CET=1")
-        endif()
-    endif(X64)
 endif(UNIX)
 
 if((X64 AND NOT WIN32) OR ARM64 OR PPC64 OR RISCV64 OR LOONGARCH64)
@@ -249,6 +263,10 @@ if(MSVC)
     # disable Microsofts suggestions for proprietary secure APIs
     add_definitions(/D_CRT_SECURE_NO_WARNINGS)
 
+    if(MSVC_VERSION LESS 1914)
+        message(FATAL_ERROR "Visual Studio 2017 15.7 (MSVC 19.14) or newer is required to build x265 with C++17")
+    endif()
+
     check_include_files(stdint.h HAVE_STDINT_H)
     if(NOT HAVE_STDINT_H)
         include_directories(compat/msvc)
@@ -280,27 +298,11 @@ if(CC STREQUAL "xlc")
 endif()
 # this option is to enable the inclusion of dynamic HDR10 library to the libx265 compilation
 option(ENABLE_HDR10_PLUS "Enable dynamic HDR10 compilation" OFF)
-if(MSVC AND (MSVC_VERSION LESS 1800) AND ENABLE_HDR10_PLUS)
-    message(FATAL_ERROR "MSVC version 12.0 or above required to support hdr10plus")
-endif()
-if(WIN32 AND (MSVC_VERSION GREATER 1800))
-    if(CMAKE_VERSION VERSION_LESS 3.7)
-        message(FATAL_ERROR "cmake version not compatible for VS 2017. Update the cmake to versions 3.7 or above")
-    endif()
-endif()
 if(GCC)
     add_definitions(-Wall -Wextra -Wshadow)
     add_definitions(-D__STDC_LIMIT_MACROS=1)
     if(NOT INTEL_CXX AND NOT CLANG AND CMAKE_CXX_COMPILER_VERSION VERSION_GREATER 8.0)
-        add_definitions(-Wno-class-memaccess)
-    endif()
-    if(ENABLE_HDR10_PLUS)
-        if(CMAKE_CXX_COMPILER_VERSION VERSION_LESS "4.8")
-            message(FATAL_ERROR "gcc version above 4.8 required to support hdr10plus")
-        endif()
-        add_definitions(-std=gnu++11)
-    else()
-        add_definitions(-std=gnu++98)
+        add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-Wno-class-memaccess>)
     endif()
     if(ENABLE_PIC)
          add_definitions(-fPIC)
@@ -472,7 +474,7 @@ int main() { return 0; }")
         # is already the default in GCC builds).
         check_cxx_compiler_flag(-flax-vector-conversions=none CC_HAS_FLAX_VEC_CONV_NONE)
         if(CC_HAS_FLAX_VEC_CONV_NONE)
-            set(ARM_ARGS ${ARM_ARGS} -flax-vector-conversions=none)
+            add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-flax-vector-conversions=none>)
         endif()
     endif()
     if(RISCV64)
@@ -534,6 +536,11 @@ int main() {
         if(CPU_HAS_RVV)
             message(STATUS "Found RVV")
             add_definitions(-DHAVE_RVV=1)
+
+            option(RVV_DCT32_OPT "Enable optimized RVV DCT32" ON)
+            if(RVV_DCT32_OPT)
+                add_definitions(-DHAVE_RVV_DCT32_OPT=1)
+            endif()
 
             set(RVV_INTRINSIC_TEST [[
 #include <riscv_vector.h>
@@ -655,7 +662,7 @@ int main() {
     # Disable exceptions. Reduce executable size, increase compability.
     check_cxx_compiler_flag(-fno-exceptions CC_HAS_FNO_EXCEPTIONS_FLAG)
     if(CC_HAS_FNO_EXCEPTIONS_FLAG)
-        add_definitions(-fno-exceptions)
+        add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-fno-exceptions>)
     endif()
     set(FSANITIZE "" CACHE STRING "-fsanitize options for GCC/clang")
     if(FSANITIZE)
@@ -930,6 +937,79 @@ endif()
 configure_file("${PROJECT_SOURCE_DIR}/x265_config.h.in"
                "${PROJECT_BINARY_DIR}/x265_config.h")
 
+option(ENABLE_MLCTUPRED "Enable ML based CTU Partition Prediction" OFF)
+if(ENABLE_MLCTUPRED)
+    list(APPEND CMAKE_MODULE_PATH "${PROJECT_SOURCE_DIR}/cmake")
+    find_package(ONNXRuntime)
+    if(NOT ONNXRuntime_FOUND)
+        message(FATAL_ERROR "ENABLE_MLCTUPRED requires ONNX Runtime (set ONNXRUNTIME_DIR)")
+    endif()
+    message(STATUS "ML CTU Pred: ONNX Runtime found")
+    message(STATUS "  Include: ${ONNX_INCLUDE_DIR}")
+    message(STATUS "  Library: ${ONNX_LIBRARY}")
+    if(ONNX_RUNTIME_DLLS)
+        message(STATUS "  Runtime: ${ONNX_RUNTIME_DLLS}")
+    endif()
+    add_definitions(-DENABLE_MLCTUPRED)
+    include_directories(SYSTEM ${ONNX_INCLUDE_DIR})
+
+    # Model search order: see MLCTUPredictor::resolveModelDir()
+    file(GLOB ML_MODEL_FILES "${PROJECT_SOURCE_DIR}/models/*.onnx")
+    set(ML_MODEL_INSTALL_DIR share/x265/models CACHE STRING "Install location of the ML CTU prediction models")
+    function(ml_install_full_path out dir)
+        file(TO_CMAKE_PATH "${dir}" dir)
+        if(NOT IS_ABSOLUTE "${dir}")
+            file(TO_CMAKE_PATH "${CMAKE_INSTALL_PREFIX}/${dir}" dir)
+        endif()
+        set(${out} "${dir}" PARENT_SCOPE)
+    endfunction()
+    ml_install_full_path(ML_MODEL_INSTALL_FULL_DIR "${ML_MODEL_INSTALL_DIR}")
+    ml_install_full_path(ML_BIN_INSTALL_FULL_DIR "${BIN_INSTALL_DIR}")
+    ml_install_full_path(ML_LIB_INSTALL_FULL_DIR "${LIB_INSTALL_DIR}")
+    # Relative to the CLI or Windows DLL (bin) and a POSIX shared library (lib)
+    file(RELATIVE_PATH ML_MODEL_REL_BIN_DIR "${ML_BIN_INSTALL_FULL_DIR}" "${ML_MODEL_INSTALL_FULL_DIR}")
+    file(RELATIVE_PATH ML_MODEL_REL_LIB_DIR "${ML_LIB_INSTALL_FULL_DIR}" "${ML_MODEL_INSTALL_FULL_DIR}")
+    set_property(DIRECTORY APPEND PROPERTY COMPILE_DEFINITIONS
+                 X265_ML_MODEL_INSTALL_DIR="${ML_MODEL_INSTALL_FULL_DIR}"
+                 X265_ML_MODEL_REL_BIN_DIR="${ML_MODEL_REL_BIN_DIR}"
+                 X265_ML_MODEL_REL_LIB_DIR="${ML_MODEL_REL_LIB_DIR}")
+    install(FILES ${ML_MODEL_FILES} DESTINATION ${ML_MODEL_INSTALL_DIR})
+    # No rpath on Windows; install the ONNX Runtime DLLs with the binaries
+    if(ONNX_RUNTIME_DLLS)
+        install(FILES ${ONNX_RUNTIME_DLLS} DESTINATION ${BIN_INSTALL_DIR})
+    endif()
+    find_package(Threads REQUIRED)
+    if(NOT MSVC)
+        set(OpenMP_pthread_LIBRARY "pthread" CACHE FILEPATH "pthread library for OpenMP")
+    endif()
+    # Only mlctu.cpp is compiled with OpenMP, see encoder/CMakeLists.txt
+    find_package(OpenMP)
+endif()
+
+# Declared before the multilib logic below, which reads it to decide whether
+# the 10/12-bit archives should be merged into the static library.
+option(ENABLE_SHARED "Build shared library" ON)
+
+# Build a single library containing the 8-bit, 10-bit and 12-bit encoders,
+# switching bit depths at runtime (see build/linux/multilib.sh). Toolchain
+# settings that CMake cannot infer (e.g. a packaging toolchain's target
+# triplet) can be passed through MULTILIB_CMAKE_ARGS.
+option(ENABLE_MULTILIB "Build a single library containing all supported bit depths" OFF)
+set(MULTILIB_CMAKE_ARGS "" CACHE STRING "Extra CMake arguments for the multilib sub-builds")
+set(MULTILIB_ARCHIVER "" CACHE STRING "Archiver used to merge the multilib static libraries")
+if(ENABLE_MULTILIB)
+    include(cmake/multilib.cmake)
+elseif(X265_MULTILIB_CACHE_OWNED)
+    # ENABLE_MULTILIB was switched back OFF in an existing build tree; drop the
+    # cache entries that the ON configuration force-wrote so the 8-bit library
+    # stops trying to link the (now stale) multilib archives.
+    unset(EXTRA_LIB CACHE)
+    unset(EXTRA_LIB)
+    unset(LINKED_10BIT CACHE)
+    unset(LINKED_12BIT CACHE)
+    unset(X265_MULTILIB_CACHE_OWNED CACHE)
+endif()
+
 add_subdirectory(encoder)
 add_subdirectory(common)
 
@@ -944,99 +1024,34 @@ if((MSVC_IDE OR XCODE OR GCC) AND ENABLE_ASSEMBLY)
 
     if(ARM OR CROSS_COMPILE_ARM)
     # compile ARM arch asm files here
-        enable_language(ASM)
-        if(APPLE AND CMAKE_OSX_ARCHITECTURES)
-            set(ARM_ARGS ${ARM_ARGS} -arch ${CMAKE_OSX_ARCHITECTURES})
-        endif()
         foreach(ASM ${ARM_ASMS})
-			set(ASM_SRC ${CMAKE_CURRENT_SOURCE_DIR}/common/arm/${ASM})
-            list(APPEND ASM_SRCS ${ASM_SRC})
-            list(APPEND ASM_OBJS ${ASM}.${SUFFIX})
-            add_custom_command(
-                OUTPUT ${ASM}.${SUFFIX}
-                COMMAND ${CMAKE_CXX_COMPILER}
-                ARGS ${ARM_ARGS} -c ${ASM_SRC} -o ${ASM}.${SUFFIX}
-                DEPENDS ${ASM_SRC})
+            list(APPEND ASM_SRCS ${CMAKE_CURRENT_SOURCE_DIR}/common/arm/${ASM})
         endforeach()
-	elseif(ARM64 OR CROSS_COMPILE_ARM64)
+    elseif(ARM64 OR CROSS_COMPILE_ARM64)
     # compile ARM64 arch asm files here
-        enable_language(ASM)
-        if(APPLE AND CMAKE_OSX_ARCHITECTURES)
-            set(ARM_ARGS ${ARM_ARGS} -arch ${CMAKE_OSX_ARCHITECTURES})
-        endif()
-        foreach(ASM ${ARM_ASMS})
-            set(ASM_SRC ${CMAKE_CURRENT_SOURCE_DIR}/common/aarch64/${ASM})
-            list(APPEND ASM_SRCS ${ASM_SRC})
-            list(APPEND ASM_OBJS ${ASM}.${SUFFIX})
-            add_custom_command(
-                OUTPUT ${ASM}.${SUFFIX}
-                COMMAND ${CMAKE_CXX_COMPILER}
-                ARGS ${ARM_ARGS} ${ASM_FLAGS} ${AARCH64_NEON_FLAG} -c ${ASM_SRC} -o ${ASM}.${SUFFIX}
-                DEPENDS ${ASM_SRC})
+        foreach(EXTENSION NEON NEON_DOTPROD SVE SVE2 SVE2_BITPERM)
+            if(EXTENSION STREQUAL "NEON")
+                set(EXTENSION_ASMS ${ARM_ASMS})
+            elseif(CPU_HAS_${EXTENSION})
+                set(EXTENSION_ASMS ${ARM_ASMS_${EXTENSION}})
+            else()
+                continue()
+            endif()
+            foreach(ASM ${EXTENSION_ASMS})
+                set(ASM_SRC ${CMAKE_CURRENT_SOURCE_DIR}/common/aarch64/${ASM})
+                list(APPEND ASM_SRCS ${ASM_SRC})
+                set_source_files_properties(${ASM_SRC} PROPERTIES
+                    COMPILE_FLAGS "${AARCH64_${EXTENSION}_FLAG}")
+            endforeach()
         endforeach()
-        if(CPU_HAS_NEON_DOTPROD)
-            foreach(ASM ${ARM_ASMS_NEON_DOTPROD})
-                set(ASM_SRC ${CMAKE_CURRENT_SOURCE_DIR}/common/aarch64/${ASM})
-                list(APPEND ASM_SRCS ${ASM_SRC})
-                list(APPEND ASM_OBJS ${ASM}.${SUFFIX})
-                add_custom_command(
-                    OUTPUT ${ASM}.${SUFFIX}
-                    COMMAND ${CMAKE_CXX_COMPILER}
-                    ARGS ${ARM_ARGS} ${ASM_FLAGS} ${AARCH64_NEON_DOTPROD_FLAG} -c ${ASM_SRC} -o ${ASM}.${SUFFIX}
-                    DEPENDS ${ASM_SRC})
-            endforeach()
-        endif()
-        if(CPU_HAS_SVE)
-            foreach(ASM ${ARM_ASMS_SVE})
-                set(ASM_SRC ${CMAKE_CURRENT_SOURCE_DIR}/common/aarch64/${ASM})
-                list(APPEND ASM_SRCS ${ASM_SRC})
-                list(APPEND ASM_OBJS ${ASM}.${SUFFIX})
-                add_custom_command(
-                    OUTPUT ${ASM}.${SUFFIX}
-                    COMMAND ${CMAKE_CXX_COMPILER}
-                    ARGS ${ARM_ARGS} ${ASM_FLAGS} ${AARCH64_SVE_FLAG} -c ${ASM_SRC} -o ${ASM}.${SUFFIX}
-                    DEPENDS ${ASM_SRC})
-            endforeach()
-        endif()
-        if(CPU_HAS_SVE2)
-            foreach(ASM ${ARM_ASMS_SVE2})
-                set(ASM_SRC ${CMAKE_CURRENT_SOURCE_DIR}/common/aarch64/${ASM})
-                list(APPEND ASM_SRCS ${ASM_SRC})
-                list(APPEND ASM_OBJS ${ASM}.${SUFFIX})
-                add_custom_command(
-                    OUTPUT ${ASM}.${SUFFIX}
-                    COMMAND ${CMAKE_CXX_COMPILER}
-                    ARGS ${ARM_ARGS} ${ASM_FLAGS} ${AARCH64_SVE2_FLAG} -c ${ASM_SRC} -o ${ASM}.${SUFFIX}
-                    DEPENDS ${ASM_SRC})
-            endforeach()
-        endif()
-        if(CPU_HAS_SVE2_BITPERM)
-            foreach(ASM ${ARM_ASMS_SVE2_BITPERM})
-                set(ASM_SRC ${CMAKE_CURRENT_SOURCE_DIR}/common/aarch64/${ASM})
-                list(APPEND ASM_SRCS ${ASM_SRC})
-                list(APPEND ASM_OBJS ${ASM}.${SUFFIX})
-                add_custom_command(
-                    OUTPUT ${ASM}.${SUFFIX}
-                    COMMAND ${CMAKE_CXX_COMPILER}
-                    ARGS ${ARM_ARGS} ${ASM_FLAGS} ${AARCH64_SVE2_BITPERM_FLAG} -c ${ASM_SRC} -o ${ASM}.${SUFFIX}
-                    DEPENDS ${ASM_SRC})
-            endforeach()
-        endif()
     elseif(RISCV64 OR CROSS_COMPILE_RISCV64)
     # compile RISCV64 arch asm files here
-        enable_language(ASM)
         foreach(ASM ${RISCV64_ASMS})
-            set(ASM_SRC ${CMAKE_CURRENT_SOURCE_DIR}/common/riscv64/${ASM})
-            list(APPEND ASM_SRCS ${ASM_SRC})
-            list(APPEND ASM_OBJS ${ASM}.${SUFFIX})
-            add_custom_command(
-                OUTPUT ${ASM}.${SUFFIX}
-                COMMAND ${CMAKE_CXX_COMPILER}
-                ARGS ${RISCV64_ARGS} ${ASM_FLAGS} -c ${ASM_SRC} -o ${ASM}.${SUFFIX}
-                DEPENDS ${ASM_SRC})
+            list(APPEND ASM_SRCS ${CMAKE_CURRENT_SOURCE_DIR}/common/riscv64/${ASM})
         endforeach()
     elseif(X86)
     # compile X86 arch asm files here
+        include(X265NasmFlags)
         foreach(ASM ${MSVC_ASMS})
             set(ASM_SRC ${CMAKE_CURRENT_SOURCE_DIR}/common/x86/${ASM})
             list(APPEND ASM_SRCS ${ASM_SRC})
@@ -1048,17 +1063,27 @@ if((MSVC_IDE OR XCODE OR GCC) AND ENABLE_ASSEMBLY)
         endforeach()
     elseif(LOONGARCH64 AND NOT HIGH_BIT_DEPTH)
     # compile LOONGARCH arch asm files here
-        enable_language(ASM)
         foreach(ASM ${LOONGARCH64_ASMS})
-            set(ASM_SRC ${CMAKE_CURRENT_SOURCE_DIR}/common/loongarch64/${ASM})
-            list(APPEND ASM_SRCS ${ASM_SRC})
-            list(APPEND ASM_OBJS ${ASM}.${SUFFIX})
-            add_custom_command(
-                OUTPUT ${ASM}.${SUFFIX}
-                COMMAND ${CMAKE_CXX_COMPILER}
-                ARGS ${LOONGARCH64_ARGS} -c ${ASM_SRC} -o ${ASM}.${SUFFIX}
-                DEPENDS ${ASM_SRC})
+            list(APPEND ASM_SRCS ${CMAKE_CURRENT_SOURCE_DIR}/common/loongarch64/${ASM})
         endforeach()
+    endif()
+    if(NOT X86 AND ASM_SRCS)
+        if(NOT CMAKE_ASM_COMPILER_TARGET)
+            if(CMAKE_C_COMPILER_TARGET)
+                set(CMAKE_ASM_COMPILER_TARGET "${CMAKE_C_COMPILER_TARGET}")
+            elseif(CMAKE_CXX_COMPILER_TARGET)
+                set(CMAKE_ASM_COMPILER_TARGET "${CMAKE_CXX_COMPILER_TARGET}")
+            endif()
+        endif()
+        enable_language(ASM)
+        add_library(x265_asm OBJECT ${ASM_SRCS})
+        if(XCODE)
+            # The Xcode generator ignores target-level compile options for ASM.
+            set_property(SOURCE ${ASM_SRCS} APPEND PROPERTY COMPILE_OPTIONS ${ASM_FLAGS})
+        else()
+            target_compile_options(x265_asm PRIVATE ${ASM_FLAGS} ${RISCV64_ARGS})
+        endif()
+        set(ASM_OBJS $<TARGET_OBJECTS:x265_asm>)
     endif()
 endif()
 source_group(ASM FILES ${ASM_SRCS})
@@ -1069,34 +1094,204 @@ source_group(ASM FILES ${ASM_SRCS})
 # then reads a half written object. Generate them from a single target that the
 # consumers depend on, so they are complete before anything links them.
 if(ASM_OBJS)
-    add_custom_target(x265-asm DEPENDS ${ASM_OBJS})
+    if(TARGET x265_asm)
+        add_custom_target(x265-asm)
+        add_dependencies(x265-asm x265_asm)
+    else()
+        add_custom_target(x265-asm DEPENDS ${ASM_OBJS})
+    endif()
 endif()
 
+set(_x265_static_target "x265-static")
+if(ENABLE_MULTILIB)
+    # The 8-bit archive is an intermediate input. The user-facing
+    # x265-static target below is an imported target for the merged archive.
+    set(_x265_static_target "${_multilib_raw_static_target}")
+endif()
 if(ENABLE_HDR10_PLUS)
-    add_library(x265-static STATIC $<TARGET_OBJECTS:encoder> $<TARGET_OBJECTS:common> $<TARGET_OBJECTS:dynamicHDR10> ${ASM_OBJS})
+    add_library(${_x265_static_target} STATIC $<TARGET_OBJECTS:encoder> $<TARGET_OBJECTS:common> $<TARGET_OBJECTS:dynamicHDR10> ${ASM_OBJS})
     add_library(hdr10plus-static STATIC $<TARGET_OBJECTS:dynamicHDR10>)
     set_target_properties(hdr10plus-static PROPERTIES OUTPUT_NAME hdr10plus)
 else()
-    add_library(x265-static STATIC $<TARGET_OBJECTS:encoder> $<TARGET_OBJECTS:common> ${ASM_OBJS})
+    add_library(${_x265_static_target} STATIC $<TARGET_OBJECTS:encoder> $<TARGET_OBJECTS:common> ${ASM_OBJS})
 endif()
 if(TARGET x265-asm)
-    add_dependencies(x265-static x265-asm)
+    add_dependencies(${_x265_static_target} x265-asm)
 endif()
-if(NOT MSVC)
+if(ENABLE_MULTILIB)
+    set_target_properties(${_x265_static_target} PROPERTIES OUTPUT_NAME x265-8bit)
+elseif(NOT MSVC)
     set_target_properties(x265-static PROPERTIES OUTPUT_NAME x265)
 endif()
-if(EXTRA_LIB)
-    target_link_libraries(x265-static ${EXTRA_LIB})
+# In the normal multilib configuration the merged archive already has the
+# EXTRA_LIB members. Do not also propagate the original archives to every
+# consumer: linking both copies is redundant and can break MSVC debug links.
+set(_x265_static_interface_libs "")
+if(EXTRA_LIB AND (NOT ENABLE_MULTILIB OR NOT "${EXTRA_LIB}" STREQUAL "${_multilib_extra_lib}"))
+    if(ENABLE_MULTILIB)
+        list(APPEND _x265_static_interface_libs ${EXTRA_LIB})
+    else()
+        target_link_libraries(x265-static ${EXTRA_LIB})
+    endif()
+endif()
+if(ENABLE_MULTILIB)
+    # Merge the 8-bit archive and both bit-depth sub-archives into the final
+    # archive without adding an anchor object to it. Single-config generators
+    # get a normal OUTPUT rule. Multi-config generators cannot use $<CONFIG>
+    # in OUTPUT with CMake 3.10, so their merge target is scheduled every time
+    # and x265-merge.cmake skips the work when the output is already current.
+    if(NOT _multilib_generator_is_multi_config)
+        add_custom_command(
+            OUTPUT "${_multilib_final_archive}"
+            COMMAND "${CMAKE_COMMAND}"
+                "-DOUTPUT=${_multilib_final_archive}"
+                "-DINPUT1=${_multilib_raw_archive}"
+                "-DINPUT2=${CMAKE_CURRENT_BINARY_DIR}/multilib/10bit/${_multilib_archive_subdir}${_multilib_archive_name}"
+                "-DINPUT3=${CMAKE_CURRENT_BINARY_DIR}/multilib/12bit/${_multilib_archive_subdir}${_multilib_archive_name}"
+                "-DARCHIVER=${_multilib_archiver}"
+                -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/x265-merge.cmake"
+            DEPENDS "${_multilib_raw_archive}"
+                    "${CMAKE_CURRENT_BINARY_DIR}/multilib/10bit/${_multilib_archive_subdir}${_multilib_archive_name}"
+                    "${CMAKE_CURRENT_BINARY_DIR}/multilib/12bit/${_multilib_archive_subdir}${_multilib_archive_name}"
+                    "${_multilib_merge_stamp}"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/cmake/x265-merge.cmake"
+            VERBATIM)
+        add_custom_target(x265-multilib-merged ALL DEPENDS "${_multilib_final_archive}")
+    else()
+        # Ninja Multi-Config needs a concrete rule for the archive named by the
+        # imported target's per-config location. Generator expressions are not
+        # allowed in BYPRODUCTS on the project's minimum CMake version, so list
+        # every configuration explicitly.
+        set(_multilib_merged_byproducts "")
+        foreach(_multilib_config IN LISTS CMAKE_CONFIGURATION_TYPES)
+            list(APPEND _multilib_merged_byproducts
+                "${CMAKE_CURRENT_BINARY_DIR}/${_multilib_config}/${_multilib_archive_name}")
+        endforeach()
+        add_custom_target(x265-multilib-merged ALL
+            BYPRODUCTS ${_multilib_merged_byproducts}
+            COMMAND "${CMAKE_COMMAND}"
+                "-DSKIP_UP_TO_DATE=ON"
+                "-DSTAMP=${_multilib_merge_stamp}"
+                "-DOUTPUT=${_multilib_final_archive}"
+                "-DINPUT1=${_multilib_raw_archive}"
+                "-DINPUT2=${CMAKE_CURRENT_BINARY_DIR}/multilib/10bit/${_multilib_archive_subdir}${_multilib_archive_name}"
+                "-DINPUT3=${CMAKE_CURRENT_BINARY_DIR}/multilib/12bit/${_multilib_archive_subdir}${_multilib_archive_name}"
+                "-DARCHIVER=${_multilib_archiver}"
+                -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/x265-merge.cmake"
+            DEPENDS "${_x265_static_target}"
+                    x265-multilib-10bit
+                    x265-multilib-12bit
+                    "${_multilib_merge_stamp}"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/cmake/x265-merge.cmake"
+            COMMENT "Merging the x265 multilib static library"
+            VERBATIM)
+    endif()
+    add_dependencies(x265-multilib-merged
+        "${_x265_static_target}" x265-multilib-10bit x265-multilib-12bit)
+
+    # Keep the upstream x265-static target name linkable in multilib builds.
+    # Projects that consume x265 through add_subdirectory() expect to link
+    # x265-static, so it must be an imported library rather than a UTILITY
+    # target. x265-multilib-static remains as the multilib-specific alias.
+    foreach(_multilib_imported_target IN ITEMS x265-multilib-static x265-static)
+        add_library(${_multilib_imported_target} STATIC IMPORTED GLOBAL)
+        if(_multilib_generator_is_multi_config)
+            foreach(_multilib_config IN LISTS CMAKE_CONFIGURATION_TYPES)
+                string(TOUPPER "${_multilib_config}" _multilib_config_upper)
+                set_target_properties(${_multilib_imported_target} PROPERTIES
+                    IMPORTED_LOCATION_${_multilib_config_upper}
+                    "${CMAKE_CURRENT_BINARY_DIR}/${_multilib_config}/${_multilib_archive_name}")
+            endforeach()
+            set_target_properties(${_multilib_imported_target} PROPERTIES
+                IMPORTED_CONFIGURATIONS "${CMAKE_CONFIGURATION_TYPES}")
+        else()
+            set_target_properties(${_multilib_imported_target} PROPERTIES
+                IMPORTED_LOCATION "${_multilib_final_archive}")
+        endif()
+        # Consumers that link the imported target also wait for its generating
+        # target; add_dependencies follows this dependency transitively.
+        add_dependencies(${_multilib_imported_target} x265-multilib-merged)
+    endforeach()
+    # install(FILES) has no build dependency. An installed INTERFACE target has
+    # no artifact, but gives the IDE INSTALL utility project a real target that
+    # transitively depends on the merge step.
+    add_library(x265-multilib-install INTERFACE)
+    add_dependencies(x265-multilib-install x265-multilib-merged)
+    # x265-static is now an imported target and has no build rule of its own.
+    # Keep an explicit build entry point for scripts; a normal build already
+    # builds the merged archive through x265-multilib-merged (ALL).
+    add_custom_target(x265-static-archive DEPENDS x265-multilib-merged)
+endif()
+if(ENABLE_MULTILIB)
+    # Make sure the 10/12-bit sub-builds are done before the 8-bit archive is
+    # merged, and run them after the 8-bit objects have been compiled (the
+    # bit-depth libraries are also built one after another), like multilib.sh
+    # does: a parallel parent build would otherwise interleave the nested
+    # build logs with the main compile output
+    add_dependencies(${_x265_static_target} x265-multilib-10bit x265-multilib-12bit)
+    foreach(_multilib_objects IN ITEMS encoder common dynamicHDR10 x265-asm)
+        if(TARGET ${_multilib_objects})
+            add_dependencies(x265-multilib-10bit ${_multilib_objects})
+        endif()
+    endforeach()
+endif()
+if(UNIX)
+    if(ENABLE_MULTILIB)
+        list(APPEND _x265_static_interface_libs Threads::Threads)
+    else()
+        target_link_libraries(x265-static Threads::Threads)
+    endif()
 endif()
 if(ENABLE_LIBVMAF)
-    target_link_libraries(x265-static ${VMAF})
+    if(ENABLE_MULTILIB)
+        list(APPEND _x265_static_interface_libs ${VMAF})
+    else()
+        target_link_libraries(x265-static ${VMAF})
+    endif()
 endif()
 if(SVTHEVC_FOUND)
-    target_link_libraries(x265-static ${SVT_HEVC_LIBRARY})
+    if(ENABLE_MULTILIB)
+        list(APPEND _x265_static_interface_libs ${SVT_HEVC_LIBRARY})
+    else()
+        target_link_libraries(x265-static ${SVT_HEVC_LIBRARY})
+    endif()
 endif()
-install(TARGETS x265-static
-    LIBRARY DESTINATION ${LIB_INSTALL_DIR}
-    ARCHIVE DESTINATION ${LIB_INSTALL_DIR})
+if(ONNXRuntime_FOUND)
+    if(ENABLE_MULTILIB)
+        list(APPEND _x265_static_interface_libs ${ONNX_LIBRARY})
+    else()
+        target_link_libraries(x265-static ${ONNX_LIBRARY})
+    endif()
+endif()
+if(OpenMP_CXX_FOUND)
+    if(ENABLE_MULTILIB)
+        list(APPEND _x265_static_interface_libs ${OpenMP_CXX_LIBRARIES})
+    else()
+        target_link_libraries(x265-static ${OpenMP_CXX_LIBRARIES})
+    endif()
+endif()
+if(ENABLE_MULTILIB AND _x265_static_interface_libs)
+    foreach(_multilib_imported_target IN ITEMS x265-multilib-static x265-static)
+        set_target_properties(${_multilib_imported_target} PROPERTIES
+            INTERFACE_LINK_LIBRARIES "${_x265_static_interface_libs}")
+    endforeach()
+endif()
+if(ENABLE_MULTILIB)
+    install(TARGETS x265-multilib-install LIBRARY DESTINATION ${LIB_INSTALL_DIR})
+    if(_multilib_generator_is_multi_config)
+        foreach(_multilib_config IN LISTS CMAKE_CONFIGURATION_TYPES)
+            install(FILES "${CMAKE_CURRENT_BINARY_DIR}/${_multilib_config}/${_multilib_archive_name}"
+                    DESTINATION ${LIB_INSTALL_DIR}
+                    CONFIGURATIONS ${_multilib_config})
+        endforeach()
+    else()
+        install(FILES "${_multilib_final_archive}" DESTINATION ${LIB_INSTALL_DIR})
+    endif()
+else()
+    install(TARGETS x265-static
+        LIBRARY DESTINATION ${LIB_INSTALL_DIR}
+        ARCHIVE DESTINATION ${LIB_INSTALL_DIR})
+endif()
 
 if(ENABLE_HDR10_PLUS)
     install(TARGETS hdr10plus-static
@@ -1155,7 +1350,6 @@ endif()
 if(NOT (MSVC_IDE OR XCODE))
     add_custom_target(clean-generated COMMAND ${CMAKE_COMMAND} -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/clean-generated.cmake)
 endif()
-option(ENABLE_SHARED "Build shared library" ON)
 if(ENABLE_SHARED)
     if(ENABLE_HDR10_PLUS)
         add_library(x265-shared SHARED "${PROJECT_BINARY_DIR}/x265.def" ${ASM_OBJS}
@@ -1177,10 +1371,23 @@ if(ENABLE_SHARED)
     if(EXTRA_LIB)
         target_link_libraries(x265-shared ${EXTRA_LIB})
     endif()
+    if(ENABLE_MULTILIB)
+        # Make sure the 10/12-bit sub-builds are done before linking this
+        # shared library
+        add_dependencies(x265-shared x265-multilib-10bit x265-multilib-12bit)
+    endif()
 	 target_link_libraries(x265-shared ${PLATFORM_LIBS})
     if(SVTHEVC_FOUND)
         target_link_libraries(x265-shared ${SVT_HEVC_LIBRARY})
     endif(SVTHEVC_FOUND)
+    if(ONNXRuntime_FOUND)
+        target_link_libraries(x265-shared ${ONNX_LIBRARY})
+        # Keep the ONNX Runtime path in the installed rpath
+        set_target_properties(x265-shared PROPERTIES INSTALL_RPATH_USE_LINK_PATH TRUE)
+    endif()
+    if(OpenMP_CXX_FOUND)
+        target_link_libraries(x265-shared ${OpenMP_CXX_LIBRARIES})
+    endif()
     if(MSVC)
         set_target_properties(x265-shared PROPERTIES OUTPUT_NAME libx265)
     else()
@@ -1222,7 +1429,7 @@ endif()
 if(X265_LATEST_TAG OR NOT GIT_FOUND)
     # convert lists of link libraries into -lstdc++ -lm etc..
     foreach(LIB ${CMAKE_CXX_IMPLICIT_LINK_LIBRARIES} ${PLATFORM_LIBS})
-        if(IS_ABSOLUTE ${LIB} AND EXISTS ${LIB})
+        if(LIB MATCHES "^-" OR (IS_ABSOLUTE "${LIB}" AND EXISTS "${LIB}"))
             list(APPEND PLIBLIST "${LIB}")
         else()
             list(APPEND PLIBLIST "-l${LIB}")
@@ -1253,7 +1460,7 @@ add_custom_target(uninstall
 # Main CLI application
 set(ENABLE_CLI ON CACHE BOOL "Build standalone CLI application")
 if(ENABLE_CLI)
-    file(GLOB InputFiles input/input.cpp input/yuv.cpp input/y4m.cpp input/*.h)
+    file(GLOB InputFiles input/input.cpp input/yuv.cpp input/y4m.cpp input/timeinput.cpp input/*.h)
     file(GLOB OutputFiles output/output.cpp output/reconplay.cpp output/*.h
                           output/yuv.cpp output/y4m.cpp # recon
                           output/raw.cpp)               # muxers
@@ -1285,18 +1492,37 @@ if(ENABLE_CLI)
         if(TARGET x265-asm)
             add_dependencies(cli x265-asm)
         endif()
+        if(UNIX)
+            target_link_libraries(cli Threads::Threads)
+        endif()
     else()
         add_executable(cli ../COPYING ${InputFiles} ${OutputFiles} ${GETOPT} ${X265_RC_FILE}
                        ${ExportDefs} x265.cpp x265.h x265cli.cpp x265cli.h abrEncApp.cpp abrEncApp.h)
         if(WIN32 OR NOT ENABLE_SHARED OR INTEL_CXX)
             # The CLI cannot link to the shared library on Windows, it
             # requires internal APIs not exported from the DLL
-            target_link_libraries(cli x265-static ${PLATFORM_LIBS})
+            if(ENABLE_MULTILIB)
+                target_link_libraries(cli x265-static ${PLATFORM_LIBS})
+                add_dependencies(cli x265-multilib-merged)
+            else()
+                target_link_libraries(cli x265-static ${PLATFORM_LIBS})
+            endif()
         else()
             target_link_libraries(cli x265-shared ${PLATFORM_LIBS})
         endif()
     endif()
     set_target_properties(cli PROPERTIES OUTPUT_NAME x265)
+    if(ENABLE_MLCTUPRED)
+        set_target_properties(cli PROPERTIES INSTALL_RPATH_USE_LINK_PATH TRUE)
+        # Stage models and ONNX Runtime DLLs to run from the build tree
+        add_custom_command(TARGET cli POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:cli>/models"
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different ${ML_MODEL_FILES} "$<TARGET_FILE_DIR:cli>/models")
+        if(ONNX_RUNTIME_DLLS)
+            add_custom_command(TARGET cli POST_BUILD
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different ${ONNX_RUNTIME_DLLS} "$<TARGET_FILE_DIR:cli>")
+        endif()
+    endif()
     if(LINKER_OPTIONS)
         # set_target_properties can't do list expansion
         string(REPLACE ";" " " LINKER_OPTION_STR "${LINKER_OPTIONS}")

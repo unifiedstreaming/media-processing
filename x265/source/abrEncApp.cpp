@@ -318,6 +318,22 @@ namespace X265_NS {
         /* get the encoder parameters post-initialization */
         m_cliopt.api->encoder_parameters(m_encoder, m_param);
 
+        /* after the encoder header, with the final keyint */
+        if (m_cliopt.timeInput)
+        {
+            m_cliopt.timeInput->logWarnings(m_param->keyframeMax);
+
+            if (strncmp(m_cliopt.timeInput->getName(), "timestamp", 9) == 0 &&
+                m_cliopt.timeInput->getVersion() == 2)
+            {
+                /* timestamp v2 files specify only the PTS of each frame, one per line.
+                 * with seeking, we have to discard seek lines prior to encoding. */
+                for (uint32_t i = 0; i < m_cliopt.seek; ++i)
+                    (void)m_cliopt.timeInput->getFrameTicksDuration(i);
+            }
+
+        }
+
         return 1;
     }
 
@@ -502,7 +518,7 @@ namespace X265_NS {
         }
 
 ret:
-        //increment analysis Write counter 
+        //increment analysis Write counter
         m_parent->m_analysisWriteCnt[m_id].incr();
         m_parent->m_analysisWrite[m_id][index].incr();
         return;
@@ -535,7 +551,7 @@ ret:
                 int analysisWrite = m_parent->m_analysisWriteCnt[analysisQId].get();
                 int written = analysisWrite * m_parent->m_passEnc[analysisQId]->m_cliopt.numRefs;
                 int analysisRead = m_parent->m_analysisReadCnt[analysisQId].get();
-                
+
                 while (m_threadActive && written == analysisRead)
                 {
                     analysisWrite = m_parent->m_analysisWriteCnt[analysisQId].waitForChange(analysisWrite);
@@ -671,7 +687,7 @@ ret:
                     goto fail;
                 }
                 else
-                    m_cliopt.totalbytes += m_cliopt.output->writeHeaders(p_nal, nal);
+                    m_cliopt.output->writeHeaders(p_nal, nal);
             }
 
             for (int view = 0; view < m_param->numViews - !!m_param->format; view++)
@@ -762,7 +778,16 @@ ret:
                             m_cliopt.qpfile = NULL;
                         }
                     }
-
+                    if (m_cliopt.psfile)
+                    {
+                        if (!m_cliopt.parsePSFile(pic_orig[view], m_param->interlaceMode))
+                        {
+                            x265_log(NULL, X265_LOG_ERROR, "can't parse psfile for frame %d in %s\n",
+                                pic_in[view]->poc, profileName);
+                            fclose(m_cliopt.psfile);
+                            m_cliopt.psfile = NULL;
+                        }
+                    }
                     if (m_cliopt.framesToBeEncoded && inFrameCount >= m_cliopt.framesToBeEncoded)
                         pic_in[view] = NULL;
                     else if (readPicture(pic_in[view], view)){
@@ -830,12 +855,13 @@ ret:
 
                             if (pic_in[view]->framesize)
                             {
+                                bool bBff = m_param->interlaceMode == 2;
                                 for (int i = 0; i < x265_cli_csps[pic_in[view]->colorSpace].planes; i++)
                                 {
-                                    char* srcP1 = (char*)pic_in[view]->planes[i];
-                                    char* srcP2 = (char*)pic_in[view]->planes[i] + pic_in[view]->stride[i];
-                                    char* p1 = (char*)picField1.planes[i];
-                                    char* p2 = (char*)picField2.planes[i];
+                                    char* srcP1 = static_cast<char*>(pic_in[view]->planes[i]) + (bBff ? pic_in[view]->stride[i] : 0);
+                                    char* srcP2 = static_cast<char*>(pic_in[view]->planes[i]) + (bBff ? 0 : pic_in[view]->stride[i]);
+                                    char* p1 = static_cast<char*>(picField1.planes[i]);
+                                    char* p2 = static_cast<char*>(picField2.planes[i]);
 
                                     int stride = picField1.stride[i];
 
@@ -869,6 +895,30 @@ ret:
                             }
                         }
                     }
+
+                    if (m_cliopt.pulldownFpsRatioNum > 0)
+                    {
+                        if (view == 0 && !m_cliopt.determineStructureForPulldown(pic_orig[0]))
+                        {
+                            x265_log(NULL, X265_LOG_ERROR, "Cannot determine a valid pulldown pattern for picture %d\n",
+                                pic_in[0]->poc);
+                            goto fail;
+                        }
+                        else /* copy the structure of the main view */
+                            pic_orig[view].picStruct = pic_orig[0].picStruct;
+                    }
+
+                    if (m_cliopt.timeInput && pic_in[view])
+                    {
+                        const uint32_t absolutePoc = pic_orig[0].poc + m_cliopt.seek;
+                        /* one duration per picture: read on the main view, shared by the others */
+                        if (view == 0)
+                            pic_orig[0].durationInTicks = m_cliopt.timeInput->getFrameTicksDuration(absolutePoc);
+                        else
+                            pic_orig[view].durationInTicks = pic_orig[0].durationInTicks;
+                        if (pic_orig[0].durationInTicks == UINT_MAX)
+                            goto fail;
+                    }
                 }
 
                 /* === FOVEATED ENCODING: inject per-frame quantOffsets ===
@@ -901,8 +951,9 @@ ret:
                                 fseek(m_foveaGazeFileFP, linePos, SEEK_SET);
                             else
                             {
-                                gazeX = fx;
-                                gazeY = fy;
+                                /* Negative coordinates mean frame center, same as --fovea-gaze */
+                                gazeX = fx > 0.0f ? fx : m_param->sourceWidth  / 2.0f;
+                                gazeY = fy > 0.0f ? fy : m_param->sourceHeight / 2.0f;
                             }
                             break;
                         }
@@ -970,8 +1021,11 @@ ret:
                     int numEncoded = api->encoder_encode(m_encoder, &p_nal, &nal, picInput, pic_recon);
 
                     int idx = (inFrameCount - 1) % m_parent->m_queueSize;
-                    m_parent->m_picIdxReadCnt[m_id][idx].incr();
-                    m_parent->m_picReadCnt[m_id].incr();
+                    if (inputNum == inputPicNum - 1)
+                    {
+                        m_parent->m_picIdxReadCnt[m_id][idx].incr();
+                        m_parent->m_picReadCnt[m_id].incr();
+                    }
                     if (m_cliopt.loadLevel && picInput)
                     {
                         m_parent->m_analysisReadCnt[m_cliopt.refId].incr();
@@ -1002,7 +1056,7 @@ ret:
                     }
                     if (nal)
                     {
-                        m_cliopt.totalbytes += m_cliopt.output->writeFrame(p_nal, nal, pic_out[0]);
+                        m_cliopt.output->writeFrame(p_nal, nal, pic_out[0]);
                         if (pts_queue)
                         {
                             pts_queue->push(-pic_out[0].pts);
@@ -1010,7 +1064,7 @@ ret:
                                 pts_queue->pop();
                         }
                     }
-                    m_cliopt.printStatus(outFrameCount);
+                    m_cliopt.printStatus(outFrameCount, m_encoder);
                 }
             }
 
@@ -1040,7 +1094,7 @@ ret:
                 }
                 if (nal)
                 {
-                    m_cliopt.totalbytes += m_cliopt.output->writeFrame(p_nal, nal, pic_out[0]);
+                    m_cliopt.output->writeFrame(p_nal, nal, pic_out[0]);
                     if (pts_queue)
                     {
                         pts_queue->push(-pic_out[0].pts);
@@ -1049,7 +1103,7 @@ ret:
                     }
                 }
 
-                m_cliopt.printStatus(outFrameCount);
+                m_cliopt.printStatus(outFrameCount, m_encoder);
 
                 if (!numEncoded)
                     break;
@@ -1358,6 +1412,7 @@ ret:
                     dest->userSEI = src->userSEI;
                     dest->rpu.payload = src->rpu.payload;
                     dest->picStruct = src->picStruct;
+                    dest->durationInTicks = src->durationInTicks;
                     dest->stride[0] = src->stride[0];
                     dest->stride[1] = src->stride[1];
                     dest->stride[2] = src->stride[2];

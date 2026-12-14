@@ -29,6 +29,21 @@
 #include "framedata.h"
 #include "analysis.h"
 
+#include <algorithm>
+#include <vector>
+
+/* "Content not found": a reference block whose luma SSD exceeds
+ * MCSTF_NOT_FOUND_FACTOR x the frame's 25th-percentile best-match SSD
+ * (the noise floor; unmatched content sits far above it). Also requires
+ * the MV-spread test. */
+#define MCSTF_NOT_FOUND_FACTOR 32
+
+/* Min per-ref velocity spread (1/16-pel per frame) for a high-SSD block to count as not found */
+#define MCSTF_NOTFOUND_MV_SPREAD 40.0
+#define MCSTF_MV_AT_REACH_PCT 20
+
+#define MCSTF_REACH_MATCH_RATIO 1.5
+
 using namespace X265_NS;
 
 namespace X265_NS {
@@ -89,6 +104,95 @@ namespace X265_NS {
         }
         return error;
     }
+
+    static int motionErrorLumaInt_c(const pixel* fenc, intptr_t fencStride, const pixel* ref, intptr_t refStride, int bs)
+    {
+        int error = 0;
+        for (int y1 = 0; y1 < bs; y1++, fenc += fencStride, ref += refStride)
+        {
+            for (int x1 = 0; x1 < bs; x1++)
+            {
+                int diff = fenc[x1] - ref[x1];
+                error += diff * diff;
+            }
+        }
+        return error;
+    }
+
+    static int motionSearchLumaFrac_c(
+        const pixel* origOrigin, intptr_t origStride,
+        const pixel* buffOrigin, intptr_t buffStride,
+        int x, int y, int cx, int cy, int range,
+        int bs, int leastError, int bitDepth, MV* bestMv)
+    {
+        X265_CHECK(range <= MCSTF_FRAC_MAX_RANGE && bs <= 16, "unsupported fractional search\n");
+
+        /* The window spans at most two integer rows (range < 16), so one horizontal pass per
+         * column position covers every row position: temp row t holds source row y + t + baseDy - 3 */
+        const int baseDy = (cy - range) >> 4;
+        const int numRows = bs + 5 + ((cy + range) >> 4) - baseDy;
+        int tempArray[2 * MCSTF_FRAC_MAX_RANGE + 1][16 + 8][16];
+
+        for (int i = 0; i <= 2 * range; i++)
+        {
+            const int dx = cx - range + i;
+            const int* xFilter = s_interpolationFilter[dx & 0xF];
+            for (int t = 1; t <= numRows; t++)
+            {
+                const pixel* sourceRow = buffOrigin + (y + t + baseDy - 3) * buffStride;
+                for (int x1 = 0; x1 < bs; x1++)
+                {
+                    const pixel* rowStart = sourceRow + x + x1 + (dx >> 4) - 3;
+                    int iSum = 0;
+                    iSum += xFilter[1] * rowStart[1];
+                    iSum += xFilter[2] * rowStart[2];
+                    iSum += xFilter[3] * rowStart[3];
+                    iSum += xFilter[4] * rowStart[4];
+                    iSum += xFilter[5] * rowStart[5];
+                    iSum += xFilter[6] * rowStart[6];
+                    tempArray[i][t][x1] = iSum;
+                }
+            }
+        }
+
+        const int maxSampleValue = (1 << bitDepth) - 1;
+        for (int dy = cy - range; dy <= cy + range; dy++)
+        {
+            const int* yFilter = s_interpolationFilter[dy & 0xF];
+            const int rowOffset = (dy >> 4) - baseDy;
+            for (int i = 0; i <= 2 * range; i++)
+            {
+                int (*temp)[16] = tempArray[i] + rowOffset;
+                int error = 0;
+                for (int y1 = 0; y1 < bs && error <= leastError; y1++)
+                {
+                    const pixel* origRow = origOrigin + (y + y1) * origStride;
+                    for (int x1 = 0; x1 < bs; x1++)
+                    {
+                        int iSum = 0;
+                        iSum += yFilter[1] * temp[y1 + 1][x1];
+                        iSum += yFilter[2] * temp[y1 + 2][x1];
+                        iSum += yFilter[3] * temp[y1 + 3][x1];
+                        iSum += yFilter[4] * temp[y1 + 4][x1];
+                        iSum += yFilter[5] * temp[y1 + 5][x1];
+                        iSum += yFilter[6] * temp[y1 + 6][x1];
+                        iSum = (iSum + (1 << 11)) >> 12;
+                        iSum = iSum < 0 ? 0 : (iSum > maxSampleValue ? maxSampleValue : iSum);
+
+                        int diff = iSum - origRow[x + x1];
+                        error += diff * diff;
+                    }
+                }
+                if (error < leastError)
+                {
+                    bestMv->set(cx - range + i, dy);
+                    leastError = error;
+                }
+            }
+        }
+        return leastError;
+    }
+
     static void applyMotion_c(
         const pixel* pSrcImage, int srcStride,
         pixel* pDstImage, int dstStride,
@@ -249,6 +353,8 @@ namespace X265_NS {
     void setupMCSTFPrimitives_scalar(MCSTFPrimitives& p)
     {
         p.motionErrorLumaFrac = motionErrorLumaFrac_c;
+        p.motionErrorLumaInt = motionErrorLumaInt_c;
+        p.motionSearchLumaFrac = motionSearchLumaFrac_c;
         p.applyMotion = applyMotion_c;
         p.computeBlockStats = computeBlockStats_c;
         p.bilateralFilter = bilateralFilter_c;
@@ -374,12 +480,20 @@ TemporalFilter::TemporalFilter()
     m_sigmaMultiplier = 9.0;
     m_sigmaZeroPoint = 10.0;
     m_overallStrength = 0.95;
+    m_notFoundSsd = 0;
+    memset(m_refUntracked, 0, sizeof(m_refUntracked));
+    m_metld = NULL;
+    m_blockVariance = NULL;
+    m_blockVarStride = 0;
+    m_blockGridStride = 0;
+    m_blockGridRows = 0;
 }
 
 TemporalFilter::~TemporalFilter()
 {
     if (m_metld)
         delete m_metld;
+    X265_FREE(m_blockVariance);
 }
 
 void TemporalFilter::init(const x265_param* param)
@@ -392,30 +506,67 @@ void TemporalFilter::init(const x265_param* param)
     m_numComponents = (m_internalCsp != X265_CSP_I400) ? MAX_NUM_COMPONENT : 1;
 
     m_metld = new MotionEstimatorTLD;
+
+    /* one entry per motionEstimationLumaDoubleRes block (half the ME block size) */
+    const int varBlockSize = m_metld->m_blockSize / 2;
+    m_blockVarStride = m_sourceWidth / varBlockSize;
+    m_blockVariance = X265_MALLOC(double, m_blockVarStride * (m_sourceHeight / varBlockSize));
+
+    /* mvs, error and ssd are indexed per 8x8 luma block, also by the chroma planes in
+     * bilateralFilterCore. The grid is sized for the larger of that and the 4x4 chroma
+     * block grid, which 4:2:2 and 4:4:4 used to index; only the luma part is read. */
+    m_blockGridStride = m_sourceWidth / 8;
+    m_blockGridRows = m_sourceHeight / 8;
+    if (m_numComponents > 1)
+    {
+        const int csx = CHROMA_H_SHIFT(m_internalCsp);
+        const int csy = CHROMA_V_SHIFT(m_internalCsp);
+        m_blockGridStride = X265_MAX(m_blockGridStride, (uint32_t)((m_sourceWidth >> csx) / 4));
+        m_blockGridRows = X265_MAX(m_blockGridRows, (uint32_t)((m_sourceHeight >> csy) / 4));
+    }
 }
 
-int TemporalFilter::createRefPicInfo(TemporalFilterRefPicInfo* refFrame, x265_param* param)
+int TemporalFilter::createRefPicInfo(TemporalFilterRefPicInfo* refFrame)
 {
-    CHECKED_MALLOC_ZERO(refFrame->mvs, MV, sizeof(MV)* ((m_sourceWidth ) / 4) * ((m_sourceHeight ) / 4));
-    refFrame->mvsStride = m_sourceWidth / 4;
-    CHECKED_MALLOC_ZERO(refFrame->mvs0, MV, sizeof(MV)* ((m_sourceWidth ) / 16) * ((m_sourceHeight ) / 16));
+    const uint32_t numBlocks = m_blockGridStride * m_blockGridRows;
+    const uint32_t numBlocks16 = (m_sourceWidth / 16) * (m_sourceHeight / 16);
+
+    // cppcheck-suppress cstyleCast
+    CHECKED_MALLOC_ZERO(refFrame->mvs, MV, numBlocks);
+    refFrame->mvsStride = m_blockGridStride;
+    // cppcheck-suppress cstyleCast
+    CHECKED_MALLOC_ZERO(refFrame->mvs0, MV, numBlocks16);
     refFrame->mvsStride0 = m_sourceWidth / 16;
-    CHECKED_MALLOC_ZERO(refFrame->mvs1, MV, sizeof(MV)* ((m_sourceWidth ) / 16) * ((m_sourceHeight ) / 16));
+    // cppcheck-suppress cstyleCast
+    CHECKED_MALLOC_ZERO(refFrame->mvs1, MV, numBlocks16);
     refFrame->mvsStride1 = m_sourceWidth / 16;
-    CHECKED_MALLOC_ZERO(refFrame->mvs2, MV, sizeof(MV)* ((m_sourceWidth ) / 16)*((m_sourceHeight ) / 16));
+    // cppcheck-suppress cstyleCast
+    CHECKED_MALLOC_ZERO(refFrame->mvs2, MV, numBlocks16);
     refFrame->mvsStride2 = m_sourceWidth / 16;
 
-    CHECKED_MALLOC_ZERO(refFrame->noise, int, sizeof(int) * ((m_sourceWidth) / 4) * ((m_sourceHeight) / 4));
-    CHECKED_MALLOC_ZERO(refFrame->error, int, sizeof(int) * ((m_sourceWidth) / 4) * ((m_sourceHeight) / 4));
+    // cppcheck-suppress cstyleCast
+    CHECKED_MALLOC_ZERO(refFrame->error, int, numBlocks);
+    // cppcheck-suppress cstyleCast
+    CHECKED_MALLOC_ZERO(refFrame->ssd, int, numBlocks);
 
     refFrame->slicetype = X265_TYPE_AUTO;
-
-    refFrame->compensatedPic = new PicYuv;
-    refFrame->compensatedPic->create(param, true);
 
     return 1;
 fail:
     return 0;
+}
+
+void TemporalFilter::resetRefPicInfo(TemporalFilterRefPicInfo* refFrame)
+{
+    const uint32_t numBlocks = m_blockGridStride * m_blockGridRows;
+    const uint32_t numBlocks16 = (m_sourceWidth / 16) * (m_sourceHeight / 16);
+
+    memset(refFrame->mvs0, 0, sizeof(MV) * numBlocks16);
+    memset(refFrame->mvs1, 0, sizeof(MV) * numBlocks16);
+    memset(refFrame->mvs2, 0, sizeof(MV) * numBlocks16);
+    memset(refFrame->mvs, 0, sizeof(MV) * numBlocks);
+    memset(refFrame->error, 0, sizeof(int) * numBlocks);
+    memset(refFrame->ssd, 0, sizeof(int) * numBlocks);
 }
 
 int MotionEstimatorTLD::motionErrorLumaSSD(pixel* src,
@@ -440,28 +591,7 @@ int MotionEstimatorTLD::motionErrorLumaSSD(pixel* src,
         dy /= m_motionVectorFactor;
 
         const pixel* bufferRowStart = buffOrigin + (y + dy) * buffStride + (x + dx);
-#if 0
-        const pixel* origRowStart = origOrigin + y * origStride + x;
-
-        for (int y1 = 0; y1 < bs; y1++)
-        {
-            for (int x1 = 0; x1 < bs; x1++)
-            {
-                int diff = origRowStart[x1] - bufferRowStart[x1];
-                error += diff * diff;
-            }
-
-            origRowStart += origStride;
-            bufferRowStart += buffStride;
-        }
-#else
-        int partEnum = partitionFromSizes(bs, bs);
-        /* copy PU block into cache */
-        primitives.pu[partEnum].copy_pp(predPUYuv.m_buf[0], FENC_STRIDE, bufferRowStart, buffStride);
-
-        error = (int)primitives.cu[partEnum].sse_pp(me.fencPUYuv.m_buf[0], FENC_STRIDE, predPUYuv.m_buf[0], FENC_STRIDE);
-
-#endif
+        error = mcstfPrim.motionErrorLumaInt(me.fencPUYuv.m_buf[0], FENC_STRIDE, bufferRowStart, buffStride, bs);
         if (error > besterror)
         {
             return error;
@@ -512,7 +642,7 @@ void TemporalFilter::applyMotion(MV *mvs, uint32_t mvsStride, PicYuv *input, Pic
     }
 }
 
-void TemporalFilter::bilateralFilterCore(Frame* frame, TemporalFilterRefPicInfo* m_mcstfRefList, int numRefs, int blockRow, int rowSize)
+void TemporalFilter::bilateralFilterCore(Frame* frame, TemporalFilterRefPicInfo* m_mcstfRefList, PicYuv** compensatedPics, int numRefs, int blockRow, int rowSize)
 {
 
     int refStrengthRow = 0;
@@ -520,12 +650,11 @@ void TemporalFilter::bilateralFilterCore(Frame* frame, TemporalFilterRefPicInfo*
     const double lumaSigmaSq = (m_QP - m_sigmaZeroPoint) * (m_QP - m_sigmaZeroPoint) * m_sigmaMultiplier;
     const double chromaSigmaSq = 30 * 30;
     PicYuv* orgPic = frame->m_fencPic;
+    const int atReach = m_metld->searchReach() - m_metld->m_motionVectorFactor;
 
+    /* only the rows compensated here are read below, so compensatedPics never leak another frame's pixels */
     for (int i = 0; i < numRefs; i++)
-    {
-        TemporalFilterRefPicInfo* ref = &m_mcstfRefList[i];
-        applyMotion(m_mcstfRefList[i].mvs, m_mcstfRefList[i].mvsStride, m_mcstfRefList[i].picBuffer, ref->compensatedPic, blockRow, rowSize);
-    }
+        applyMotion(m_mcstfRefList[i].mvs, m_mcstfRefList[i].mvsStride, m_mcstfRefList[i].picBuffer, compensatedPics[i], blockRow, rowSize);
 
     for (int c = 0; c < m_numComponents; c++)
     {
@@ -553,15 +682,22 @@ void TemporalFilter::bilateralFilterCore(Frame* frame, TemporalFilterRefPicInfo*
             for (int bx = 0; bx + blkSize <= width; bx += blkSize)
             {
                 const pixel* srcPel = srcPelPlane + by * srcStride + bx;
+                /* mvs, error and ssd come from the luma motion search: index them by the
+                 * co-located 8x8 luma block, whatever the plane's block size and subsampling */
+                const int lumaBlkRow = (by << csy) / 8;
+                const int lumaBlkCol = (bx << csx) / 8;
 
                 // Step 1: noise computation via SIMD primitive
+                /* Per block scratch: the row jobs run in parallel and, with 4:2:2 or 4:4:4
+                 * chroma, a job's chroma blocks map onto other jobs' rows of any shared grid. */
+                int blockNoise[MCSTF_MAX_REFS];
                 double minError = DBL_MAX;
                 for (int i = 0; i < numRefs; i++)
                 {
                     TemporalFilterRefPicInfo* refPicInfo = &m_mcstfRefList[i];
-                    const intptr_t refStride = (!c) ? refPicInfo->compensatedPic->m_stride
-                        : refPicInfo->compensatedPic->m_strideC;
-                    const pixel* refPel = refPicInfo->compensatedPic->m_picOrg[c]
+                    const intptr_t refStride = (!c) ? compensatedPics[i]->m_stride
+                        : compensatedPics[i]->m_strideC;
+                    const pixel* refPel = compensatedPics[i]->m_picOrg[c]
                         + by * refStride + bx;
 
                     int iVariance = 0, iDiffsum = 0;
@@ -571,20 +707,47 @@ void TemporalFilter::bilateralFilterCore(Frame* frame, TemporalFilterRefPicInfo*
 
                     const int cntV = blkSize * blkSize;
                     const int cntD = 2 * cntV - blkSize - blkSize;
-                    refPicInfo->noise[(by / blkSize) * refPicInfo->mvsStride + (bx / blkSize)] =
-                        (int)round((15.0 * cntD / cntV * iVariance + 5.0) / (iDiffsum + 5.0));
-                    minError = X265_MIN(minError,
-                        (double)refPicInfo->error[(by / blkSize) * refPicInfo->mvsStride + (bx / blkSize)]);
+                    blockNoise[i] = (int)round((15.0 * cntD / cntV * iVariance + 5.0) / (iDiffsum + 5.0));
+                    /* an unused reference must not scale the weights of the others */
+                    if (!m_refUntracked[i])
+                        minError = X265_MIN(minError, (double)refPicInfo->error[lumaBlkRow * refPicInfo->mvsStride + lumaBlkCol]);
                 }
 
                 // Step 2: pre-compute vww / vsw (block-level)
                 double vww[MCSTF_MAX_REFS] = {};
                 double vsw[MCSTF_MAX_REFS] = {};
+
+                 /* motion reliability for this block: spread of per-frame velocity (mv / origOffset)
+                 * across references, read from the co-located luma 8x8 block. ~0 for static or a
+                 * coherent pan (grain/detail -> keep filtering), large when motion search could not
+                 * track the block (ghost/incorrect blend -> allow the not-found test to drop it). */
+                double vsumx = 0, vsumy = 0, vsqx = 0, vsqy = 0;
+                int vn = 0;
+                for (int i = 0; i < numRefs; i++)
+                {
+                    TemporalFilterRefPicInfo *rp = &m_mcstfRefList[i];
+                    if (!rp->origOffset || m_refUntracked[i]) continue;
+                    const int li = lumaBlkRow * rp->mvsStride + lumaBlkCol;
+                    const double vx = (double)rp->mvs[li].x / rp->origOffset;
+                    const double vy = (double)rp->mvs[li].y / rp->origOffset;
+                    vsumx += vx;
+                    vsumy += vy;
+                    vsqx += vx * vx;
+                    vsqy += vy * vy;
+                    vn++;
+                }
+                double mvSpread = 0;
+                if (vn > 1)
+                {
+                    const double mx = vsumx / vn, my = vsumy / vn;
+                    mvSpread = sqrt(X265_MAX(0.0, vsqx / vn - mx * mx) + X265_MAX(0.0, vsqy / vn - my * my));
+                }
+
                 for (int i = 0; i < numRefs; i++)
                 {
                     TemporalFilterRefPicInfo* refPicInfo = &m_mcstfRefList[i];
-                    const int error = refPicInfo->error[(by / blkSize) * refPicInfo->mvsStride + (bx / blkSize)];
-                    const int noise = refPicInfo->noise[(by / blkSize) * refPicInfo->mvsStride + (bx / blkSize)];
+                    const int error = refPicInfo->error[lumaBlkRow * refPicInfo->mvsStride + lumaBlkCol];
+                    const int noise = blockNoise[i];
                     const int index = X265_MIN(3, std::abs(refPicInfo->origOffset) - 1);
                     double ww = 1, sw = 1;
                     ww *= (noise < 25) ? 1 : 1.2;
@@ -592,6 +755,22 @@ void TemporalFilter::bilateralFilterCore(Frame* frame, TemporalFilterRefPicInfo*
                     ww *= (error < 50) ? 1.2 : ((error > 100) ? 0.8 : 1);
                     sw *= (error < 50) ? 1.3 : 1;
                     ww *= ((minError + 1) / (error + 1));
+
+                    const int ssdIdx = lumaBlkRow * refPicInfo->mvsStride + lumaBlkCol;
+                    /* with <2 usable references mvSpread fall back to
+                     * reference's own MV pinned at the search reach. */
+                    bool motionUnreliable;
+                    if (vn > 1)
+                        motionUnreliable = mvSpread > MCSTF_NOTFOUND_MV_SPREAD;
+                    else
+                    {
+                        const MV& mv = refPicInfo->mvs[ssdIdx];
+                        motionUnreliable = abs(mv.x) >= atReach || abs(mv.y) >= atReach;
+                    }
+                    if (m_notFoundSsd && refPicInfo->ssd[ssdIdx] > m_notFoundSsd && motionUnreliable)
+                        ww = 0;
+                    if (m_refUntracked[i])
+                        ww = 0;
                     vww[i] = weightScaling * s_refStrengths[refStrengthRow][index] * ww;
                     vsw[i] = 2 * sw * sigmaSq;
                 }
@@ -601,10 +780,9 @@ void TemporalFilter::bilateralFilterCore(Frame* frame, TemporalFilterRefPicInfo*
                 intptr_t     refBlkStrides[MCSTF_MAX_REFS];
                 for (int i = 0; i < numRefs; i++)
                 {
-                    TemporalFilterRefPicInfo* refPicInfo = &m_mcstfRefList[i];
-                    refBlkStrides[i] = (!c) ? refPicInfo->compensatedPic->m_stride
-                        : refPicInfo->compensatedPic->m_strideC;
-                    refBlkPtrs[i] = refPicInfo->compensatedPic->m_picOrg[c]
+                    refBlkStrides[i] = (!c) ? compensatedPics[i]->m_stride
+                        : compensatedPics[i]->m_strideC;
+                    refBlkPtrs[i] = compensatedPics[i]->m_picOrg[c]
                         + by * refBlkStrides[i] + bx;
                 }
                 mcstfPrim.bilateralFilter(srcPel, srcStride, numRefs, refBlkPtrs, refBlkStrides, vww, vsw, bitDepthDiffWeighting, maxSampleValue,
@@ -614,8 +792,94 @@ void TemporalFilter::bilateralFilterCore(Frame* frame, TemporalFilterRefPicInfo*
     }
 }
 
+void TemporalFilter::computeNotFoundThreshold(Frame* frame, TemporalFilterRefPicInfo* mcstfRefList, int numRef)
+{
+    const int blkSize = 8;  /* the luma block of motionEstimationLumaDoubleRes */
+    const int blocksX = frame->m_fencPic->m_picWidth / blkSize;
+    const int blocksY = frame->m_fencPic->m_picHeight / blkSize;
+    const uint32_t stride = mcstfRefList[0].mvsStride;
+
+    std::vector<int> bestSsd;
+    bestSsd.reserve((size_t)blocksX * blocksY);
+    for (int by = 0; by < blocksY; by++)
+    {
+        for (int bx = 0; bx < blocksX; bx++)
+        {
+            int best = INT_MAX;
+            for (int i = 0; i < numRef; i++)
+                if (!m_refUntracked[i])
+                    best = X265_MIN(best, mcstfRefList[i].ssd[by * stride + bx]);
+            bestSsd.push_back(best);
+        }
+    }
+
+    if (bestSsd.empty())
+    {
+        m_notFoundSsd = 0;
+        return;
+    }
+
+    std::vector<int>::iterator q = bestSsd.begin() + bestSsd.size() / 4;
+    std::nth_element(bestSsd.begin(), q, bestSsd.end());
+    const int64_t matchSsd = *q;
+
+    const int64_t floorSsd = (int64_t)(blkSize * blkSize) * (4LL << (2 * (m_bitDepth - 8)));
+    m_notFoundSsd = X265_MAX(MCSTF_NOT_FOUND_FACTOR * matchSsd, floorSsd);
+}
+
+int TemporalFilter::markUntrackedRefs(Frame *frame, TemporalFilterRefPicInfo *mcstfRefList, int numRef)
+{
+    const int blkSize = 8; /* the luma block of motionEstimationLumaDoubleRes */
+    const int blocksX = frame->m_fencPic->m_picWidth / blkSize;
+    const int blocksY = frame->m_fencPic->m_picHeight / blkSize;
+    const int numBlocks = blocksX * blocksY;
+    const int atReach = m_metld->searchReach() - m_metld->m_motionVectorFactor; /* within one pel of it */
+    double reachPct[MCSTF_MAX_REFS];
+    int medianSsd[MCSTF_MAX_REFS];
+    std::vector<int> ssd(numBlocks);
+
+    int bestSsd = INT_MAX; /* best median SSD among the references under the share */
+    for (int i = 0; i < numRef; i++)
+    {
+        const TemporalFilterRefPicInfo &ref = mcstfRefList[i];
+        int count = 0;
+        for (int by = 0; by < blocksY; by++)
+        {
+            for (int bx = 0; bx < blocksX; bx++)
+            {
+                const MV &mv = ref.mvs[by * ref.mvsStride + bx];
+                count += abs(mv.x) >= atReach || abs(mv.y) >= atReach;
+                ssd[by * blocksX + bx] = ref.ssd[by * ref.mvsStride + bx];
+            }
+        }
+        std::nth_element(ssd.begin(), ssd.begin() + numBlocks / 2, ssd.end());
+        medianSsd[i] = ssd[numBlocks / 2];
+        reachPct[i] = 100.0 * count / numBlocks;
+        m_refUntracked[i] = count * 100 > numBlocks * MCSTF_MV_AT_REACH_PCT;
+        if (!m_refUntracked[i])
+            bestSsd = X265_MIN(bestSsd, medianSsd[i]);
+    }
+
+    int numTracked = 0;
+    for (int i = 0; i < numRef; i++)
+    {
+        if (m_refUntracked[i] && bestSsd != INT_MAX && medianSsd[i] <= MCSTF_REACH_MATCH_RATIO * bestSsd)
+        {
+            m_refUntracked[i] = false;
+            x265_log(frame->m_param, X265_LOG_DEBUG, "MCSTF: POC %d reference %+d kept, %.1f%% of MVs at the search reach, median SSD %.2fx the best\n",
+                     frame->m_poc, mcstfRefList[i].origOffset, reachPct[i], (double)medianSsd[i] / X265_MAX(bestSsd, 1));
+        }
+        if (m_refUntracked[i])
+            x265_log(frame->m_param, X265_LOG_DEBUG, "MCSTF: POC %d reference %+d not used, %.1f%% of MVs at the search reach\n",
+                     frame->m_poc, mcstfRefList[i].origOffset, reachPct[i]);
+        else
+            numTracked++;
+    }
+    return numTracked;
+}
+
 //  Splits the frame into 64-row blocks, dispatches jobs to the threadpool via BilateralFilterGroup, then returns.
-void TemporalFilter::bilateralFilter(Frame* curFrame, TemporalFilterRefPicInfo* mcstfRefList, ThreadPool* pool)
+void TemporalFilter::bilateralFilter(Frame* curFrame, TemporalFilterRefPicInfo* mcstfRefList, PicYuv** compensatedPics, ThreadPool* pool)
 {
     const int numRef       = curFrame->m_mcstf->m_numRef;
     const int rowSize      = 64;
@@ -625,16 +889,21 @@ void TemporalFilter::bilateralFilter(Frame* curFrame, TemporalFilterRefPicInfo* 
     if (numRef == 0)
         return;
 
+    if (!markUntrackedRefs(curFrame, mcstfRefList, numRef))
+        return;
+
+    computeNotFoundThreshold(curFrame, mcstfRefList, numRef);
+
     if (!pool)
     {
-        bilateralFilterCore(curFrame, mcstfRefList, numRef, 0, 0);
+        bilateralFilterCore(curFrame, mcstfRefList, compensatedPics, numRef, 0, 0);
         return;
     }
 
     BilateralFilterGroup filterGroup(*this, pool);
 
     for (int row = 0; row < numBlockRows; row++)
-        filterGroup.add(curFrame, mcstfRefList, numRef, row, rowSize);
+        filterGroup.add(curFrame, mcstfRefList, compensatedPics, numRef, row, rowSize);
 
     filterGroup.finishBatch();
 }
@@ -748,8 +1017,36 @@ void MotionEstimatorTLD::motionEstimationLuma(MV *mvs, uint32_t mvStride, pixel*
 }
 
 
+void MotionEstimatorTLD::computeBlockVariance(PicYuv* orig, double* blockVariance, uint32_t varStride, int row, const int rowSize)
+{
+    /* same block walk as motionEstimationLumaDoubleRes */
+    const int blockSize  = m_blockSize / 2;
+    const int origWidth  = orig->m_picWidth;
+    const int origHeight = orig->m_picHeight;
+    const int rowStart   = row * rowSize;
+    if (rowStart > origHeight)
+        return;
+    const int rowEnd = (!rowSize) ? origHeight : X265_MIN(rowStart + rowSize, origHeight);
+
+    for (int blockY = rowStart; blockY + blockSize <= rowEnd; blockY += blockSize)
+    {
+        for (int blockX = 0; blockX + blockSize <= origWidth; blockX += blockSize)
+        {
+            /* identical formula to motionEstimationLumaDoubleRes's per-reference inline variance,
+             * so precomputing it once leaves the filtered output bit-exact */
+            const pixel* blkOrigin = orig->m_picOrg[0] + blockY * orig->m_stride + blockX;
+            uint64_t sumSqr = primitives.cu[partitionFromSizes(blockSize, blockSize)].var(blkOrigin, orig->m_stride);
+            uint32_t sum = (uint32_t)sumSqr;
+            uint32_t sqr = (uint32_t)(sumSqr >> 32);
+            const int N = blockSize * blockSize;
+            blockVariance[(blockY / blockSize) * varStride + (blockX / blockSize)] = (double)sqr - ((double)sum * sum) / N;
+        }
+    }
+}
+
 void MotionEstimatorTLD::motionEstimationLumaDoubleRes(MV *mvs, uint32_t mvStride, PicYuv *orig, PicYuv *buffer,
-                                                       const MV *previous, uint32_t prevMvStride, int factor, int* minError, int row, const int rowSize)
+                                                       const MV *previous, uint32_t prevMvStride, int factor, int* minError, int* rawSsd, int row, const int rowSize,
+                                                       const double* blockVariance, uint32_t varStride)
 {
 
     int range = 0;
@@ -836,20 +1133,9 @@ void MotionEstimatorTLD::motionEstimationLumaDoubleRes(MV *mvs, uint32_t mvStrid
             }
 
             prevBest = best;
-            int doubleRange = 3;
-            for (int y2 = prevBest.y - doubleRange; y2 <= prevBest.y + doubleRange; y2++)
-            {
-                for (int x2 = prevBest.x - doubleRange; x2 <= prevBest.x + doubleRange; x2++)
-                {
-                    error = motionErrorLumaSSD(orig->m_picOrg[0], (int)orig->m_stride, buffer->m_picOrg[0], blockX, blockY, x2, y2, blockSize, leastError);
-
-                    if (error < leastError)
-                    {
-                        best.set(x2, y2);
-                        leastError = error;
-                    }
-                }
-            }
+            const int doubleRange = MCSTF_FRAC_MAX_RANGE;
+            leastError = mcstfPrim.motionSearchLumaFrac(orig->m_picOrg[0], orig->m_stride, buffer->m_picOrg[0], orig->m_stride,
+                blockX, blockY, prevBest.x, prevBest.y, doubleRange, blockSize, leastError, m_bitDepth, &best);
 
             /* Using Above block's Motion vector only when above block is available within the same thread */
             if (blockY != rowStart)
@@ -880,16 +1166,13 @@ void MotionEstimatorTLD::motionEstimationLumaDoubleRes(MV *mvs, uint32_t mvStrid
                 }
             }
 
-            const pixel* blkOrigin = orig->m_picOrg[0] + blockY * orig->m_stride + blockX;
-            uint64_t sumSqr = primitives.cu[partitionFromSizes(blockSize, blockSize)].var(blkOrigin, orig->m_stride);
-            uint32_t sum = (uint32_t)sumSqr;
-            uint32_t sqr = (uint32_t)(sumSqr >> 32);
-            const int N = blockSize * blockSize;
-            double variance = (double)sqr - ((double)sum * sum) / N;
+            const double variance = blockVariance[(blockY / blockSize) * varStride + (blockX / blockSize)];
+
+            int mvIdx = (blockY / stepSize) * mvStride + (blockX / stepSize);
+            rawSsd[mvIdx] = leastError;
 
             leastError = (int)(20 * ((leastError + 5.0) / (variance + 5.0)) + (leastError / (blockSize * blockSize)) / 50);
 
-            int mvIdx = (blockY / stepSize) * mvStride + (blockX / stepSize);
             mvs[mvIdx] = best;
             minError[mvIdx] = leastError;
         }
@@ -900,12 +1183,6 @@ void TemporalFilter::destroyRefPicInfo(TemporalFilterRefPicInfo* curFrame)
 {
     if (curFrame)
     {
-        if (curFrame->compensatedPic)
-        {
-            curFrame->compensatedPic->destroy();
-            delete curFrame->compensatedPic;
-        }
-
         if (curFrame->mvs)
             X265_FREE(curFrame->mvs);
         if (curFrame->mvs0)
@@ -914,9 +1191,9 @@ void TemporalFilter::destroyRefPicInfo(TemporalFilterRefPicInfo* curFrame)
             X265_FREE(curFrame->mvs1);
         if (curFrame->mvs2)
             X265_FREE(curFrame->mvs2);
-        if (curFrame->noise)
-            X265_FREE(curFrame->noise);
         if (curFrame->error)
             X265_FREE(curFrame->error);
+        if (curFrame->ssd)
+            X265_FREE(curFrame->ssd);
     }
 }

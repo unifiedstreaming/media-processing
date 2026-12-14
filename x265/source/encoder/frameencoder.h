@@ -44,6 +44,9 @@
 #include "threadedme.h"
 #include "threading.h"
 #include <queue>
+#ifdef ENABLE_MLCTUPRED
+#include "mlctu.h"
+#endif
 
 namespace X265_NS {
 // private x265 namespace
@@ -189,7 +192,7 @@ public:
     void destroy();
 
     /* triggers encode of a new frame by the worker thread */
-    bool startCompressFrame(Frame* curFrame[MAX_LAYERS]);
+    bool startCompressFrame(Frame *curFrame[MAX_LAYERS], bool needReconOutput);
 
     /* blocks until worker thread is done, returns access unit */
     Frame **getEncodedPicture(NALList& list);
@@ -201,6 +204,7 @@ public:
     Event                    m_completionEvent;
     int                      m_localTldIdx;
     bool                     m_reconfigure; /* reconfigure in progress */
+    bool m_bNeedReconOutput;
     volatile bool            m_threadActive;
     volatile bool            *m_bAllRowsStop;
     volatile int             m_completionCount;
@@ -257,6 +261,7 @@ public:
     Frame**                  m_retFrameBuffer;
     NoiseReduction*          m_nr;
     ThreadLocalData*         m_tld; /* for --no-wpp */
+    PicYuv*                  m_mcstfCompensatedPics[MCSTF_MAX_REFS]; /* MCSTF motion-compensated references of the frame being filtered */
     Bitstream*               m_outStreams;
     Bitstream*               m_backupStreams;
     uint32_t*                m_substreamSizes;
@@ -272,6 +277,12 @@ public:
     NALList                  m_nalList;
 
     int                      m_sLayerId;
+
+#ifdef ENABLE_MLCTUPRED
+    MLCTUBuffers             m_mlBuffers;   /* ML model inputs */
+    MLPredictionRequest      m_mlRequest;   /* reused for each I-frame */
+    ThreadSafeInteger        m_mlRowsReady; /* CTU rows with ML predictions ready */
+#endif
 
     std::queue<CTUTask>      m_tmeTasks;
     Lock                     m_tmeTasksLock;
@@ -314,7 +325,7 @@ protected:
     void threadMain();
     int  collectCTUStatistics(const CUData& ctu, FrameStats* frameLog);
     void noiseReductionUpdate();
-    void writeTrailingSEIMessages(int layer);
+    void writeTrailingSEIMessages(int layer, uint8_t sliceTempIdPlus1);
     bool writeToneMapInfo(x265_sei_payload *payload);
 
     /* Called by WaveFront::findJob() */
