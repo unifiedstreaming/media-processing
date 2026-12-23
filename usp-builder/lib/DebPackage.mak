@@ -221,12 +221,6 @@ $(call check-package-not-installed,$(package))
 #
 # Set some derived variables
 #
-override ubuntu := $(strip \
-  $(if $(filter %ubuntu,$(shell . /etc/os-release && echo $$ID)), \
-    yes \
-  ) \
-)
-
 override deb-package-basename := $(package)_$(pkg-version)-$(pkg-revision)_$(deb-arch)
 
 override deb-package-filename := $(deb-package-basename).deb

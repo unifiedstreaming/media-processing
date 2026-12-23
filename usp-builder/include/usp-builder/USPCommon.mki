@@ -116,12 +116,16 @@ cygwin := $(if $(windows),$(if $(findstring cygwin,$(shell $(MAKE) --version)),y
 unix-like := $(if $(windows),$(cygwin),yes)
 
 #
-# $(darwin) and $(freebsd) are non-empty when detected
+# $(darwin), $(freebsd), $(linux), $(ubuntu) and $(amzn) are non-empty
+# when detected
 #
 uname-s := $(if $(unix-like),$(shell uname -s))
 darwin := $(if $(filter darwin% Darwin%,$(uname-s)),yes)
 freebsd := $(if $(filter freeBSD% FreeBSD%,$(uname-s)),yes)
 linux := $(if $(filter linux% Linux%,$(uname-s)),yes)
+linux-distro-id := $(if $(linux),$(shell . /etc/os-release && echo $$ID))
+ubuntu := $(if $(filter %ubuntu,$(linux-distro-id)),yes)
+amzn := $(if $(filter amzn%,$(linux-distro-id)),yes)
 
 #
 # $(dev-null) is the name of the system bitbucket
